@@ -7,6 +7,7 @@ use std::{
 };
 use tokio::{process::Command, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
 
 pub fn locate() -> Option<PathBuf> {
     discovery().1
@@ -36,11 +37,12 @@ pub fn discovery() -> (&'static str, Option<PathBuf>) {
     ("unavailable", None)
 }
 #[cfg(windows)]
-fn win_credential(target: &str) -> Result<(String, String)> {
+fn win_credential(target: &str) -> Result<(String, Zeroizing<String>)> {
     use std::{ptr, slice};
     use windows_sys::Win32::Security::Credentials::{
         CRED_TYPE_GENERIC, CREDENTIALW, CredFree, CredReadW,
     };
+    use zeroize::Zeroize;
     ensure!(!target.contains('\0'), "invalid credential target");
     let target: Vec<u16> = target.encode_utf16().chain([0]).collect();
     let mut raw: *mut CREDENTIALW = ptr::null_mut();
@@ -51,7 +53,17 @@ fn win_credential(target: &str) -> Result<(String, String)> {
     struct Owner(*mut CREDENTIALW);
     impl Drop for Owner {
         fn drop(&mut self) {
-            unsafe { CredFree(self.0.cast()) }
+            unsafe {
+                let cred = &*self.0;
+                if !cred.CredentialBlob.is_null() {
+                    slice::from_raw_parts_mut(
+                        cred.CredentialBlob,
+                        cred.CredentialBlobSize as usize,
+                    )
+                    .zeroize();
+                }
+                CredFree(self.0.cast());
+            }
         }
     }
     let _owner = Owner(raw);
@@ -70,24 +82,27 @@ fn win_credential(target: &str) -> Result<(String, String)> {
     let username = String::from_utf16(unsafe { slice::from_raw_parts(value.UserName, n) })?;
     let blob =
         unsafe { slice::from_raw_parts(value.CredentialBlob, value.CredentialBlobSize as usize) };
-    let units: Vec<_> = blob
+    let len = blob
         .chunks_exact(2)
-        .map(|s| u16::from_le_bytes([s[0], s[1]]))
-        .collect();
-    let pass = String::from_utf16(&units)?
-        .trim_end_matches('\0')
-        .to_owned();
-    ensure!(
-        !username.is_empty() && !pass.contains('\0'),
-        "invalid credential fields"
-    );
+        .rposition(|s| s != [0, 0])
+        .map_or(0, |i| (i + 1) * 2);
+    let units = blob[..len]
+        .chunks_exact(2)
+        .map(|s| u16::from_le_bytes([s[0], s[1]]));
+    let mut pass = Zeroizing::new(String::with_capacity(units.len() * 3));
+    for unit in char::decode_utf16(units) {
+        let c = unit.map_err(|_| anyhow::anyhow!("invalid credential text"))?;
+        ensure!(c != '\0', "invalid credential fields");
+        pass.push(c);
+    }
+    ensure!(!username.is_empty(), "invalid credential fields");
     Ok((username, pass))
 }
 #[cfg(not(windows))]
-fn win_credential(_: &str) -> Result<(String, String)> {
+fn win_credential(_: &str) -> Result<(String, Zeroizing<String>)> {
     anyhow::bail!("Windows credentials require a Windows host")
 }
-fn secret(name: Option<&str>) -> Result<String> {
+fn env_value(name: Option<&str>) -> Result<String> {
     name.and_then(|k| std::env::var(k).ok())
         .context("a configured credential is unavailable")
 }
@@ -95,8 +110,8 @@ struct Guest {
     binary: PathBuf,
     vmx: String,
     account: String,
-    password: String,
-    vm_password: Option<String>,
+    password: Zeroizing<String>,
+    vm_password: Option<Zeroizing<String>>,
 }
 impl Guest {
     fn new(p: &Profile) -> Result<Self> {
@@ -104,15 +119,15 @@ impl Guest {
             win_credential(key)?
         } else {
             (
-                secret(p.username_env.as_deref())?,
-                secret(p.password_env.as_deref())?,
+                env_value(p.username_env.as_deref())?,
+                Zeroizing::new(env_value(p.password_env.as_deref())?),
             )
         };
         ensure!(!account.is_empty(), "guest user name is empty");
         let vm_password = p
             .vm_password_env
             .as_ref()
-            .map(|v| secret(Some(v)))
+            .map(|v| env_value(Some(v)).map(Zeroizing::new))
             .transpose()?;
         Ok(Self {
             binary: p
@@ -147,23 +162,25 @@ impl Vmrun for Guest {
         }
         cmd.args(["-gu", &self.account, "-gp", &self.password, op, &self.vmx])
             .args(args);
-        let result =
-            tokio::time::timeout(Duration::from_secs(25), cmd.stdin(Stdio::null()).output())
-                .await
-                .context("guest operation timed out")??;
+        let child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        drop(cmd);
+        let result = tokio::time::timeout(Duration::from_secs(25), child.wait_with_output())
+            .await
+            .context("guest operation timed out")??;
+        let stdout = Zeroizing::new(result.stdout);
+        let stderr = Zeroizing::new(result.stderr);
         if !result.status.success() {
-            let mut detail = String::from_utf8_lossy(if result.stderr.is_empty() {
-                &result.stdout
-            } else {
-                &result.stderr
-            })
-            .into_owned();
-            for secret in [
-                &self.password,
-                self.vm_password.as_ref().unwrap_or(&self.password),
-            ] {
+            let mut detail = Zeroizing::new(
+                String::from_utf8_lossy(if stderr.is_empty() { &stdout } else { &stderr })
+                    .into_owned(),
+            );
+            for secret in std::iter::once(&self.password).chain(&self.vm_password) {
                 if !secret.is_empty() {
-                    detail = detail.replace(secret, "[redacted]");
+                    detail = Zeroizing::new(detail.replace(secret.as_str(), "[redacted]"));
                 }
             }
             anyhow::bail!(

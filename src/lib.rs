@@ -1,4 +1,5 @@
 pub mod api;
+mod auth;
 pub mod cli;
 mod clipboard;
 mod codec;

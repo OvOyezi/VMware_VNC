@@ -211,7 +211,7 @@ impl Input {
             .iter()
             .any(|code| matches!(code, 0xffe5 | 0xff7f | 0xff14))
         {
-            link.state.lock().unwrap().leds = None;
+            link.state.lock().leds = None;
         }
         Self::send_chord(link, &c.codes, true).await
     }
@@ -434,7 +434,7 @@ impl Input {
         );
         let check_caps = || -> Result<()> {
             if let Some(expected) = a["expect_caps_lock"].as_bool() {
-                let s = link.state.lock().unwrap();
+                let s = link.state.lock();
                 ensure!(
                     s.leds.as_ref().and_then(|v| v["caps_lock"].as_bool()) == Some(expected),
                     "Caps Lock is unknown or differs from expectation"

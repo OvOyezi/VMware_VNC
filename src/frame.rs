@@ -163,17 +163,34 @@ impl Surface {
             self.image =
                 Arc::new(RgbImage::from_raw(r.width, r.height, rgb.into_flattened()).unwrap());
         } else {
-            let image = Arc::make_mut(&mut self.image);
-            let stride = image.width() as usize * 3;
-            for (row, pixels) in rgb.chunks_exact(r.width as usize).enumerate() {
-                let offset = (r.y as usize + row) * stride + r.x as usize * 3;
-                image.as_mut()[offset..offset + pixels.len() * 3]
-                    .copy_from_slice(pixels.as_flattened());
-            }
+            self.put_region(r, rgb.as_flattened());
         }
         self.known.mark(r);
         self.changed(r, encoding);
         Ok(())
+    }
+    fn put_region(&mut self, r: Rect, rgb: &[u8]) {
+        let stride = self.image.width() as usize * 3;
+        let start = r.y as usize * stride + r.x as usize * 3;
+        let rows = rgb
+            .chunks_exact(r.width as usize * 3)
+            .enumerate()
+            .map(|(y, pixels)| (start + y * stride, pixels));
+        let mut first = 0;
+        if Arc::strong_count(&self.image) > 1 {
+            let existing = self.image.as_raw();
+            let Some(changed) = rows
+                .clone()
+                .position(|(offset, pixels)| &existing[offset..offset + pixels.len()] != pixels)
+            else {
+                return;
+            };
+            first = changed;
+        }
+        let image = Arc::make_mut(&mut self.image);
+        for (offset, pixels) in rows.skip(first) {
+            image.as_mut()[offset..offset + pixels.len()].copy_from_slice(pixels);
+        }
     }
     pub fn copy(&mut self, r: Rect, x: u32, y: u32) -> Result<()> {
         ensure!(

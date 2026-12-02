@@ -374,9 +374,22 @@ async fn command(engine: &Service, op: &str, m: &ArgMatches) -> Result<(Value, u
     let pw = if m.get_flag("ask-password") {
         password::prompt()?
     } else {
-        String::new()
+        zeroize::Zeroizing::default()
     };
-    let connect=call(engine,"connect",json!({"host":string(m,"host").unwrap_or(""),"port":m.get_one::<u16>("port").copied().unwrap_or(0),"url":string(m,"url").unwrap_or(""),"profile":string(m,"profile").unwrap_or(""),"password":pw})).await?;
+    let target = json!({
+        "host": string(m, "host").unwrap_or(""),
+        "port": m.get_one::<u16>("port").copied().unwrap_or(0),
+        "url": string(m, "url").unwrap_or(""),
+        "profile": string(m, "profile").unwrap_or("")
+    });
+    let connect = engine
+        .call_with_auth(
+            "vnc_connect",
+            target,
+            CancellationToken::new(),
+            crate::auth::VncAuth::from_password(pw),
+        )
+        .await?;
     if matches!(op, "status" | "connect") {
         return Ok((connect.data, 0));
     }

@@ -1,22 +1,25 @@
 use crate::{
     api::{self, Fields, Spec},
+    auth::VncAuth,
     config::{self, Config, Endpoint},
     guest,
     picture::{Reply, Shot},
     session::{self, Desktop},
 };
 use anyhow::{Context, Result, bail, ensure};
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
 
 struct Snapshot {
     last: Instant,
@@ -37,11 +40,11 @@ struct Permit<'a> {
 }
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
-        self.slot.cache.lock().unwrap().last = Instant::now();
+        self.slot.cache.lock().last = Instant::now();
         if self.slot.pending.fetch_sub(1, Ordering::SeqCst) == 1
             && self.slot.generation.load(Ordering::Acquire) == 0
         {
-            let mut slots = self.service.slots.lock().unwrap();
+            let mut slots = self.service.slots.lock();
             if self.slot.pending.load(Ordering::SeqCst) == 0
                 && self.slot.generation.load(Ordering::Acquire) == 0
                 && slots
@@ -64,31 +67,30 @@ pub struct Service {
     pub cfg: Config,
     pub tools: BTreeMap<String, Spec>,
     slots: Mutex<BTreeMap<String, Arc<Slot>>>,
-    profiles: Mutex<Option<Arc<Profiles>>>,
+    profiles: OnceCell<Profiles>,
     stopping: CancellationToken,
     shutdown_failure: Mutex<Option<String>>,
 }
 impl Service {
     pub fn new(cfg: Config) -> Arc<Self> {
         crate::rfb::monotonic(Instant::now());
-        let profiles = cfg.profiles.is_none().then(|| Arc::new(BTreeMap::new()));
+        let profiles = cfg.profiles.is_none().then(BTreeMap::new);
         Arc::new(Self {
             cfg,
             tools: api::tools(),
             slots: Mutex::new(BTreeMap::new()),
-            profiles: Mutex::new(profiles),
+            profiles: OnceCell::new_with(profiles),
             stopping: CancellationToken::new(),
             shutdown_failure: Mutex::default(),
         })
     }
-    fn profiles(&self) -> Result<Arc<Profiles>> {
-        let mut cached = self.profiles.lock().unwrap();
-        if let Some(profiles) = &*cached {
-            return Ok(profiles.clone());
-        }
-        let profiles = Arc::new(config::profiles(self.cfg.profiles.as_deref())?);
-        *cached = Some(profiles.clone());
-        Ok(profiles)
+    async fn profiles(&self) -> Result<&Profiles> {
+        self.profiles
+            .get_or_try_init(|| async {
+                let path = self.cfg.profiles.clone();
+                tokio::task::spawn_blocking(move || config::profiles(path.as_deref())).await?
+            })
+            .await
     }
     pub fn start_reaper(service: &Arc<Self>) {
         if service.cfg.idle.is_zero() {
@@ -103,7 +105,7 @@ impl Service {
                 let Some(service) = weak.upgrade() else { break };
                 delay = interval;
                 let expired = {
-                    let mut registry = service.slots.lock().unwrap();
+                    let mut registry = service.slots.lock();
                     let keys: Vec<_> = registry
                         .iter()
                         .filter(|(_, slot)| {
@@ -113,7 +115,7 @@ impl Service {
                             let left = service
                                 .cfg
                                 .idle
-                                .saturating_sub(slot.cache.lock().unwrap().last.elapsed());
+                                .saturating_sub(slot.cache.lock().last.elapsed());
                             if left.is_zero() {
                                 return true;
                             }
@@ -147,12 +149,12 @@ impl Service {
         let detail = format!("Session cleanup failed: {error:#}");
         eprintln!("{detail}");
         if self.stopping.is_cancelled() {
-            self.shutdown_failure.lock().unwrap().get_or_insert(detail);
+            self.shutdown_failure.lock().get_or_insert(detail);
         }
     }
     pub async fn shutdown(&self) -> Result<()> {
         self.stop_requests();
-        let slots = std::mem::take(&mut *self.slots.lock().unwrap());
+        let slots = std::mem::take(&mut *self.slots.lock());
         for result in
             futures_util::future::join_all(slots.values().map(|slot| Self::close_slot(slot))).await
         {
@@ -160,13 +162,13 @@ impl Service {
                 self.report_cleanup_failure(&error);
             }
         }
-        if let Some(detail) = self.shutdown_failure.lock().unwrap().take() {
+        if let Some(detail) = self.shutdown_failure.lock().take() {
             bail!("{detail}");
         }
         Ok(())
     }
     fn reserve<'a>(&'a self, name: &'a str, create: bool) -> Result<Permit<'a>> {
-        let mut registry = self.slots.lock().unwrap();
+        let mut registry = self.slots.lock();
         if !registry.contains_key(name) {
             ensure!(create, "unknown session {name}");
             ensure!(
@@ -202,47 +204,66 @@ impl Service {
     fn current(&self, name: &str, slot: &Arc<Slot>) -> bool {
         self.slots
             .lock()
-            .unwrap()
             .get(name)
             .is_some_and(|s| Arc::ptr_eq(s, slot))
     }
     fn forget(&self, name: &str, slot: &Arc<Slot>) {
-        let mut slots = self.slots.lock().unwrap();
+        let mut slots = self.slots.lock();
         if slots.get(name).is_some_and(|s| Arc::ptr_eq(s, slot)) {
             slots.remove(name);
         }
     }
     fn cache(&self, slot: &Slot, desktop: &Desktop) {
-        let mut cache = slot.cache.lock().unwrap();
-        cache.status = desktop.status(&self.cfg);
+        let mut status = desktop.status(&self.cfg);
+        let mut cache = slot.cache.lock();
+        std::mem::swap(&mut cache.status, &mut status);
         cache.status_at = Instant::now();
     }
     fn inventory(&self) -> Value {
-        let registry = self.slots.lock().unwrap();
-        let list:Vec<_>=registry.iter().map(|(name,slot)|{let s=slot.cache.lock().unwrap();let n=slot.pending.load(Ordering::SeqCst);
-            json!({"session_id":name,"last_known_status":s.status,"outstanding_calls":n,"pending_work_operations":n,"visual_wait_active":slot.visual.load(Ordering::Acquire),"idle_seconds":s.last.elapsed().as_secs_f64(),"status_age_seconds":s.status_at.elapsed().as_secs_f64(),"closing":false})}).collect();
+        let sessions: Vec<_> = self
+            .slots
+            .lock()
+            .iter()
+            .map(|(name, slot)| (name.clone(), slot.clone()))
+            .collect();
+        let list: Vec<_> = sessions.into_iter().map(|(name, slot)| {
+            let (status, last, status_at) = {
+                let cache = slot.cache.lock();
+                (cache.status.clone(), cache.last, cache.status_at)
+            };
+            let n = slot.pending.load(Ordering::SeqCst);
+            let mut entry = json!({
+                "session_id": name, "outstanding_calls": n, "pending_work_operations": n,
+                "visual_wait_active": slot.visual.load(Ordering::Acquire), "closing": false,
+                "idle_seconds": last.elapsed().as_secs_f64(), "status_age_seconds": status_at.elapsed().as_secs_f64()
+            });
+            entry["last_known_status"] = status;
+            entry
+        }).collect();
         json!({"session_count":list.len(),"sessions":list,"max_sessions":self.cfg.sessions,"max_pending_per_session":self.cfg.pending,"idle_timeout_seconds":self.cfg.idle.as_secs_f64(),"status_note":"Status is cached. Use vnc_status to query a desktop."})
     }
     pub fn diagnostics(&self) -> Value {
         let (source, vmrun) = guest::discovery();
-        let count = self.profiles.lock().unwrap().as_ref().map(|p| p.len());
-        let slots = self.slots.lock().unwrap();
+        let count = self.profiles.get().map(Profiles::len);
+        let slots = self.slots.lock();
         let connected = slots
             .values()
-            .filter(|s| s.cache.lock().unwrap().status["connected"] == true)
+            .filter(|s| s.cache.lock().status["connected"] == true)
             .count();
+        let leases = slots.len();
+        drop(slots);
         let workers = tokio::runtime::Handle::try_current()
             .map(|rt| rt.metrics().num_workers())
             .unwrap_or(0);
         json!({"schema_version":2,"application":{"name":"vmware-vnc","version":env!("CARGO_PKG_VERSION")},
             "host":{"system":std::env::consts::OS,"platform":std::env::consts::FAMILY,"architecture":std::env::consts::ARCH},
             "runtime_versions":{"mcp":{"available":true,"implementation":"rmcp"},"rfb":{"available":true,"implementation":"rust-rfb"}},
-            "transport":{"engine":"rust-rfb","io_threads":workers,"lease_count":slots.len(),"connection_count":connected},
+            "transport":{"engine":"rust-rfb","io_threads":workers,"lease_count":leases,"connection_count":connected},
             "vmrun":{"source":source,"path":vmrun,"exists":vmrun.as_ref().is_some_and(|p|p.is_file())},
             "configured_profiles":count,"profiles_loaded":count.is_some(),"profiles_configured":self.cfg.profiles.is_some(),
             "max_sessions":self.cfg.sessions,"max_pending_per_session":self.cfg.pending})
     }
-    fn target(&self, a: &Value) -> Result<(Endpoint, String, Option<(String, config::Profile)>)> {
+    async fn target(&self, a: &Value) -> Result<(Endpoint, Option<(String, config::Profile)>)> {
         let host = a.string("host")?.trim();
         let port = u16::try_from(a.int("port")?)?;
         let url = a.string("url")?.trim();
@@ -255,7 +276,8 @@ impl Service {
                 "URL cannot be combined with a guest profile"
             );
             let p = self
-                .profiles()?
+                .profiles()
+                .await?
                 .get(name)
                 .cloned()
                 .context("unknown guest profile")?;
@@ -283,17 +305,30 @@ impl Service {
         } else {
             Endpoint::parse(&self.cfg.host, self.cfg.port, &self.cfg.url)?
         };
-        let provided = a.string("password")?;
-        let password = if provided.is_empty() {
-            std::env::var(&self.cfg.password_env).unwrap_or_default()
-        } else {
-            provided.to_owned()
-        };
-        Ok((endpoint, password, profile))
+        Ok((endpoint, profile))
     }
-    pub async fn call(&self, name: &str, raw: Value, cancel: CancellationToken) -> Result<Reply> {
+    pub async fn call(
+        &self,
+        name: &str,
+        mut raw: Value,
+        cancel: CancellationToken,
+    ) -> Result<Reply> {
+        let auth = if let Some(Value::String(value)) = raw.get_mut("password") {
+            VncAuth::from_password(Zeroizing::new(std::mem::take(value)))
+        } else {
+            VncAuth::Empty
+        };
+        self.call_with_auth(name, raw, cancel, auth).await
+    }
+    pub(crate) async fn call_with_auth(
+        &self,
+        name: &str,
+        raw: Value,
+        cancel: CancellationToken,
+        auth: VncAuth,
+    ) -> Result<Reply> {
         let cancel = cancel.child_token();
-        let request = self.dispatch(name, raw, cancel.clone());
+        let request = self.dispatch(name, raw, cancel.clone(), auth);
         tokio::pin!(request);
         tokio::select! {
             biased;
@@ -304,7 +339,13 @@ impl Service {
             result = &mut request => result,
         }
     }
-    async fn dispatch(&self, name: &str, raw: Value, cancel: CancellationToken) -> Result<Reply> {
+    async fn dispatch(
+        &self,
+        name: &str,
+        raw: Value,
+        cancel: CancellationToken,
+        auth: VncAuth,
+    ) -> Result<Reply> {
         ensure!(
             !cancel.is_cancelled(),
             "operation cancelled before dispatch"
@@ -316,7 +357,7 @@ impl Service {
             "diagnostics" => return Ok(Reply::json(self.diagnostics())),
             "profiles" => {
                 return Ok(Reply::json(
-                    json!({"profiles":self.profiles()?.iter().map(|(n,p)|guest::public(n,p)).collect::<Vec<_>>()}),
+                    json!({"profiles":self.profiles().await?.iter().map(|(n,p)|guest::public(n,p)).collect::<Vec<_>>()}),
                 ));
             }
             "sessions" => return Ok(Reply::json(self.inventory())),
@@ -331,12 +372,24 @@ impl Service {
                 "named sessions require a connection_id"
             );
         }
-        if op == "status" && name == "default" && !self.slots.lock().unwrap().contains_key(name) {
+        if op == "status" && name == "default" && !self.slots.lock().contains_key(name) {
             let mut data = session::offline(&self.cfg);
             data["session_id"] = name.into();
             return Ok(Reply::json(data));
         }
-        let target = (op == "connect").then(|| self.target(&a)).transpose()?;
+        let target = if op == "connect" {
+            let (endpoint, profile) = self.target(&a).await?;
+            let auth = if auth.is_empty() {
+                VncAuth::from_password(Zeroizing::new(
+                    std::env::var(&self.cfg.password_env).unwrap_or_default(),
+                ))
+            } else {
+                auth
+            };
+            Some((endpoint, auth, profile))
+        } else {
+            None
+        };
         let permit = self.reserve(name, op == "connect")?;
         let slot = &permit.slot;
         if op == "wait_for" {
@@ -348,7 +401,7 @@ impl Service {
             g = tokio::time::timeout(self.cfg.budget, slot.desktop.lock()) => g.context("session queue timed out before dispatch")?,
         };
         ensure!(self.current(name, slot), "session was replaced");
-        if let Some((endpoint, password, profile)) = target {
+        if let Some((endpoint, auth, profile)) = target {
             slot.generation.fetch_add(1, Ordering::AcqRel);
             if let Some(mut existing) = guard.take() {
                 if let Err(error) = existing.close().await {
@@ -357,7 +410,7 @@ impl Service {
                     return Err(error.context("cleanup failed before reconnect"));
                 }
             }
-            let established = tokio::select! {biased; _=cancel.cancelled()=>Err(anyhow::anyhow!("connection cancelled")),res=Desktop::connect(&self.cfg,endpoint,password,profile)=>res};
+            let established = tokio::select! {biased; _=cancel.cancelled()=>Err(anyhow::anyhow!("connection cancelled")),res=Desktop::connect(&self.cfg,endpoint,auth,profile)=>res};
             match established {
                 Ok(d) => {
                     let mut value = d.status(&self.cfg);
@@ -399,7 +452,7 @@ impl Service {
             ensure!(
                 self.current(name, slot)
                     && slot.generation.load(Ordering::Acquire) == generation
-                    && state.lock().unwrap().connected,
+                    && state.lock().connected,
                 "desktop changed during wait"
             );
             return Ok(Reply::json(
@@ -442,7 +495,7 @@ impl Service {
         let permit = self.reserve(name, false)?;
         let mut guard = permit.slot.desktop.lock().await;
         let d = guard.as_mut().context("desktop is disconnected")?;
-        let b = d.link.state.lock().unwrap().desktop;
+        let b = d.link.state.lock().desktop;
         let r = region.unwrap_or(b);
         ensure!(b.contains(r), "invalid reference bounds");
         let key = session::id();
@@ -561,7 +614,7 @@ impl Service {
         ensure!(
             self.current(name, slot)
                 && slot.generation.load(Ordering::Acquire) == generation
-                && state.lock().unwrap().connected,
+                && state.lock().connected,
             "desktop changed during visual wait"
         );
         let mut out = last.screenshot(a)?;

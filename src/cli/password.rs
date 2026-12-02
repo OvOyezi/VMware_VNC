@@ -39,7 +39,7 @@ impl Drop for InputMode<'_> {
     }
 }
 
-pub(super) fn prompt() -> io::Result<String> {
+pub(super) fn prompt() -> io::Result<Zeroizing<String>> {
     let input = OpenOptions::new()
         .read(true)
         .write(true)
@@ -61,7 +61,7 @@ pub(super) fn prompt() -> io::Result<String> {
     password
 }
 
-fn edit(mut next: impl FnMut() -> io::Result<Option<char>>) -> io::Result<String> {
+fn edit(mut next: impl FnMut() -> io::Result<Option<char>>) -> io::Result<Zeroizing<String>> {
     let mut chars = Zeroizing::new(Vec::<char>::with_capacity(32));
     while let Some(key) = next()? {
         let keep = match key {
@@ -106,7 +106,9 @@ fn edit(mut next: impl FnMut() -> io::Result<Option<char>>) -> io::Result<String
         chars[keep..].zeroize();
         chars.truncate(keep);
     }
-    let mut value = String::with_capacity(chars.iter().map(|c| c.len_utf8()).sum());
+    let mut value = Zeroizing::new(String::with_capacity(
+        chars.iter().map(|c| c.len_utf8()).sum(),
+    ));
     value.extend(chars.iter());
     Ok(value)
 }
@@ -115,7 +117,7 @@ fn edit(mut next: impl FnMut() -> io::Result<Option<char>>) -> io::Result<String
 mod tests {
     use super::*;
 
-    fn type_keys(input: &str) -> io::Result<String> {
+    fn type_keys(input: &str) -> io::Result<Zeroizing<String>> {
         let mut keys = input.chars();
         edit(|| Ok(keys.next()))
     }
@@ -145,7 +147,7 @@ mod tests {
                 master.write_all(keys)?;
                 let result = edit(|| terminal::read_char(&slave));
                 if keys.ends_with(b"\n") {
-                    assert_eq!(result?, "a中");
+                    assert_eq!(result?.as_str(), "a中");
                 } else {
                     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
                 }
@@ -160,13 +162,18 @@ mod tests {
     #[test]
     fn editing_preserves_unicode_and_ignores_navigation_keys() {
         let long = "é🙂".repeat(65);
-        assert_eq!(type_keys(&format!("{long}\r")).unwrap(), long);
-        assert_eq!(type_keys("ab🙂\u{7f}中\u{1b}[D\r").unwrap(), "ab中");
+        assert_eq!(type_keys(&format!("{long}\r")).unwrap().as_str(), long);
         assert_eq!(
-            type_keys("old\u{15}two words  \u{17}字\n").unwrap(),
+            type_keys("ab🙂\u{7f}中\u{1b}[D\r").unwrap().as_str(),
+            "ab中"
+        );
+        assert_eq!(
+            type_keys("old\u{15}two words  \u{17}字\n")
+                .unwrap()
+                .as_str(),
             "two 字"
         );
-        assert_eq!(type_keys("\r").unwrap(), "");
+        assert_eq!(type_keys("\r").unwrap().as_str(), "");
     }
 
     #[test]
@@ -179,6 +186,6 @@ mod tests {
             type_keys("\u{4}").unwrap_err().kind(),
             io::ErrorKind::UnexpectedEof
         );
-        assert_eq!(type_keys("abc\u{4}d\n").unwrap(), "abcd");
+        assert_eq!(type_keys("abc\u{4}d\n").unwrap().as_str(), "abcd");
     }
 }

@@ -4,6 +4,30 @@ use crate::{
 };
 use flate2::{Compression, write::ZlibEncoder};
 use std::io::Write;
+
+#[test]
+fn identical_partial_updates_publish_new_observations_and_changed_rows_preserve_older_frames() {
+    let desktop = Rect::full(8, 5);
+    let area = Rect::new(2, 1, 3, 3);
+    let mut surface = Surface::new(8, 5).unwrap();
+    surface
+        .put(desktop, vec![[11; 3]; desktop.area()], "raw")
+        .unwrap();
+    let first = surface.publish().unwrap();
+    let mut pixels = vec![[11; 3]; area.area()];
+    surface.put(area, pixels.clone(), "hextile").unwrap();
+    let same = surface.publish().unwrap();
+    assert!(std::sync::Arc::ptr_eq(&same.image, &first.image));
+    assert_eq!(same.updated, vec![area]);
+    assert_eq!(same.encoding, "hextile");
+    pixels[8] = [31, 32, 33];
+    surface.put(area, pixels, "raw").unwrap();
+    let changed = surface.publish().unwrap();
+    assert_eq!(changed.image.get_pixel(4, 3).0, [31, 32, 33]);
+    assert_eq!(same.image.get_pixel(4, 3).0, [11; 3]);
+    assert_eq!(changed.image.get_pixel(2, 1).0, [11; 3]);
+}
+
 fn packed(data: &[u8]) -> Vec<u8> {
     let mut z = ZlibEncoder::new(Vec::new(), Compression::default());
     z.write_all(data).unwrap();

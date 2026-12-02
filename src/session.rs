@@ -1,5 +1,6 @@
 use crate::{
     api::Fields,
+    auth::VncAuth,
     config::{Config, Endpoint, Profile},
     frame::Rect,
     guest,
@@ -22,7 +23,7 @@ pub fn offline(config: &Config) -> Value {
 pub struct Desktop {
     pub id: String,
     endpoint: Endpoint,
-    password: String,
+    snapshot_auth: VncAuth,
     profile: Option<(String, Profile)>,
     pub link: Link,
     input: Input,
@@ -39,18 +40,22 @@ impl Desktop {
     pub async fn connect(
         config: &Config,
         endpoint: Endpoint,
-        password: String,
+        auth: VncAuth,
         profile: Option<(String, Profile)>,
     ) -> Result<Self> {
-        let link = Link::open(&endpoint, &password, config).await?;
+        let link = Link::open(&endpoint, &auth, config).await?;
         let (observed, observed_resize) = {
-            let live = link.state.lock().unwrap();
+            let live = link.state.lock();
             (live.frame.as_ref().map(|s| s.bounds()), live.resizes)
         };
         Ok(Self {
             id: id(),
             endpoint,
-            password,
+            snapshot_auth: if config.mode == "refresh" {
+                VncAuth::Empty
+            } else {
+                auth
+            },
             profile,
             link,
             input: Input::default(),
@@ -77,14 +82,15 @@ impl Desktop {
         })
     }
     fn screen(&self) -> Result<Rect> {
-        let live = self.link.state.lock().unwrap();
+        let live = self.link.state.lock();
         ensure!(live.connected, "desktop is disconnected");
         self.observed_screen(&live)
             .context("capture a complete desktop before sending input after a display change")
     }
     pub fn status(&self, config: &Config) -> Value {
-        let live = self.link.state.lock().unwrap();
+        let live = self.link.state.lock();
         if !live.connected {
+            drop(live);
             return offline(config);
         }
         let utf8 = live.clipboard.enabled;
@@ -96,13 +102,31 @@ impl Desktop {
             .map(|f| f.bounds())
             .filter(|_| live.desktop.area() > 0)
             .or(observed);
-        json!({"connected":true,"connection_id":self.id,"screenshot_mode":config.mode,"host":self.endpoint.host,"port":self.endpoint.port,"transport":self.endpoint.kind,"name":self.link.name,"width":dims.map(|r|r.width),"height":dims.map(|r|r.height),"display_state":if observed.is_some(){"ready"}else{"unavailable"},"guest_profile":self.profile.as_ref().map(|(n,_)|n),"keyboard_state":{"ime_mode":null,"leds":live.leds},"capabilities":{"literal_text_transport":if utf8{Some("clipboard")}else if guest{Some("guest")}else{None},"utf8_clipboard":utf8,"guest_text":guest,"preferred_encoding":config.encoding,"wire_encoding":live.frame.as_ref().map(|f|f.encoding),"engine":"rust-rfb","refresh_strategy":self.strategy,"fence":live.fence,"continuous_updates":live.continuous}})
+        let wire_encoding = live.frame.as_ref().map(|f| f.encoding);
+        let (fence, continuous, leds) = (live.fence, live.continuous, live.leds.clone());
+        drop(live);
+        let mut status = json!({
+            "connected": true, "connection_id": self.id, "screenshot_mode": config.mode,
+            "host": self.endpoint.host, "port": self.endpoint.port, "transport": self.endpoint.kind,
+            "name": self.link.name, "width": dims.map(|r| r.width), "height": dims.map(|r| r.height),
+            "display_state": if observed.is_some() { "ready" } else { "unavailable" },
+            "guest_profile": self.profile.as_ref().map(|(name, _)| name),
+            "keyboard_state": {"ime_mode": null, "leds": null},
+            "capabilities": {
+                "literal_text_transport": if utf8 { Some("clipboard") } else if guest { Some("guest") } else { None },
+                "utf8_clipboard": utf8, "guest_text": guest, "preferred_encoding": config.encoding,
+                "wire_encoding": wire_encoding, "engine": "rust-rfb", "refresh_strategy": self.strategy,
+                "fence": fence, "continuous_updates": continuous
+            }
+        });
+        status["keyboard_state"]["leds"] = leds.unwrap_or(Value::Null);
+        status
     }
     pub async fn capture(&mut self, region: Option<Rect>, cfg: &Config) -> Result<Shot> {
         let started = Instant::now();
         let before = self.link.bytes.load(Ordering::Relaxed);
         if let Some(r) = region {
-            let bounds = self.link.state.lock().unwrap().desktop;
+            let bounds = self.link.state.lock().desktop;
             if bounds.area() > 0 {
                 ensure!(bounds.contains(r), "region outside desktop");
             }
@@ -126,19 +150,19 @@ impl Desktop {
                             epoch,
                         ));
                     }
-                    Err(e) if cfg.mode != "auto" || !self.link.state.lock().unwrap().connected => {
+                    Err(e) if cfg.mode != "auto" || !self.link.state.lock().connected => {
                         return Err(e);
                     }
                     Err(_) => {}
                 }
             }
             let epoch = {
-                let live = self.link.state.lock().unwrap();
+                let live = self.link.state.lock();
                 ensure!(live.connected, "desktop is disconnected");
                 live.resizes
             };
             let (frame, bytes) =
-                Link::snapshot(&self.endpoint, &self.password, cfg, region).await?;
+                Link::snapshot(&self.endpoint, &self.snapshot_auth, cfg, region).await?;
             if cfg.mode == "auto" {
                 self.strategy = "fresh".into();
             }
@@ -147,7 +171,7 @@ impl Desktop {
         .await;
         let sampled = sampled.and_then(|sample| {
             let (frame, _, _, epoch) = &sample;
-            let live = self.link.state.lock().unwrap();
+            let live = self.link.state.lock();
             ensure!(live.connected, "desktop disconnected during capture");
             ensure!(
                 live.resizes == *epoch && live.desktop == frame.bounds(),
@@ -224,7 +248,7 @@ impl Desktop {
         let mut shot = pinned;
         let mut ref_frame = None;
         let mut out = if a["keyboard_fields"].is_array() {
-            let leds = self.link.state.lock().unwrap().leds.clone();
+            let leds = self.link.state.lock().leds.clone();
             let (data, missing) = keyboard(a, leds)?;
             let mut out = Reply::json(data);
             if missing {
@@ -326,7 +350,7 @@ impl Desktop {
                 y.as_i64().context("supply both focus coordinates")?,
             )?),
         };
-        let can_clip = self.link.state.lock().unwrap().clipboard.enabled;
+        let can_clip = self.link.state.lock().clipboard.enabled;
         let route = match method {
             "guest" => Some("guest"),
             "clipboard" if can_clip => Some("clipboard"),
@@ -394,10 +418,7 @@ impl Desktop {
     }
     pub async fn execute(&mut self, op: &str, a: &Value, cfg: &Config) -> Result<Reply> {
         if op != "status" {
-            ensure!(
-                self.link.state.lock().unwrap().connected,
-                "desktop is disconnected"
-            );
+            ensure!(self.link.state.lock().connected, "desktop is disconnected");
         }
         match op {
             "screenshot" => {
@@ -414,7 +435,7 @@ impl Desktop {
             "click_if_matches" => self.click_if_matches(a, cfg).await,
             "status" => Ok(Reply::json(self.status(cfg))),
             "clipboard_get" => {
-                let s = self.link.state.lock().unwrap();
+                let s = self.link.state.lock();
                 Ok(Reply::json(
                     json!({"text":s.clipboard.received,"encoding":s.clipboard.encoding,"cached":true}),
                 ))

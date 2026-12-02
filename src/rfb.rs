@@ -1,4 +1,5 @@
 use crate::{
+    auth::VncAuth,
     clipboard::{Clipboard, LIMIT},
     codec::{Decoder, bytes},
     config::{Config, Endpoint},
@@ -10,11 +11,14 @@ use des::{
     Des,
     cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray},
 };
+use futures_util::FutureExt;
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, Weak,
         atomic::{AtomicU64, Ordering},
     },
     task::{Context as Task, Poll},
@@ -27,7 +31,7 @@ use tokio::{
     time::timeout,
 };
 
-type Writer = Arc<AsyncMutex<WriteHalf<Socket>>>;
+type Writer = AsyncMutex<WriteHalf<Socket>>;
 pub type State = Arc<Mutex<Live>>;
 const LED_VM: i32 = 0x574d5668;
 const EXT_CLIP: i32 = 0xc0a1e5ceu32 as i32;
@@ -49,6 +53,63 @@ pub struct Live {
     capture: Option<PendingCapture>,
     pub resizes: u64,
 }
+struct ConnectionState {
+    live: State,
+    events: watch::Sender<()>,
+    failure: Option<String>,
+}
+impl ConnectionState {
+    fn new(desktop: Rect) -> (Self, watch::Receiver<()>) {
+        let live = Arc::new(Mutex::new(Live {
+            desktop,
+            frame: None,
+            leds: None,
+            clipboard: Clipboard::default(),
+            fence: false,
+            continuous: false,
+            failure: None,
+            connected: true,
+            capture: None,
+            resizes: 0,
+        }));
+        let (events, updates) = watch::channel(());
+        (
+            Self {
+                live,
+                events,
+                failure: None,
+            },
+            updates,
+        )
+    }
+
+    async fn run<R: AsyncRead + Unpin>(
+        mut self,
+        read: R,
+        writer: Arc<Writer>,
+        surface: Surface,
+        layout: crate::pixel::Layout,
+        scope: Option<Rect>,
+        budget: Duration,
+    ) {
+        let result = receive(read, &writer, &self, surface, layout, scope, budget).await;
+        self.failure = result.err().map(|e| e.to_string());
+        drop(self);
+    }
+}
+impl Drop for ConnectionState {
+    fn drop(&mut self) {
+        let mut live = self.live.lock();
+        live.connected = false;
+        live.frame = None;
+        live.leds = None;
+        live.clipboard = Clipboard::default();
+        live.failure = self.failure.take();
+        live.capture = None;
+        drop(live);
+        self.events.send_replace(());
+    }
+}
 struct Counted<R> {
     io: R,
     bytes: Arc<AtomicU64>,
@@ -61,17 +122,20 @@ impl<R: AsyncRead + Unpin> AsyncRead for Counted<R> {
     ) -> Poll<std::io::Result<()>> {
         let prev = buf.filled().len();
         let res = Pin::new(&mut self.io).poll_read(cx, buf);
-        self.bytes
-            .fetch_add((buf.filled().len() - prev) as u64, Ordering::Relaxed);
+        let count = buf.filled().len() - prev;
+        if count != 0 {
+            self.bytes.fetch_add(count as u64, Ordering::Relaxed);
+        }
         res
     }
 }
 pub struct Link {
     pub name: String,
     pub state: State,
-    writer: Writer,
-    updates: watch::Receiver<u64>,
-    reader: JoinHandle<()>,
+    writer: Weak<Writer>,
+    updates: watch::Receiver<()>,
+    reader: Option<JoinHandle<()>>,
+    timeout: Duration,
     pub bytes: Arc<AtomicU64>,
 }
 impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Counted<W> {
@@ -91,13 +155,15 @@ impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Counted<W> {
 }
 impl Drop for Link {
     fn drop(&mut self) {
-        self.reader.abort();
+        if let Some(reader) = &self.reader {
+            reader.abort();
+        }
     }
 }
 
 async fn handshake(
     socket: &mut Socket,
-    password: &str,
+    password: &VncAuth,
     encoding: &str,
 ) -> Result<(String, Rect, crate::pixel::Layout)> {
     let mut banner = [0; 12];
@@ -118,6 +184,7 @@ async fn handshake(
     socket
         .write_all(format!("RFB 003.{version:03}\n").as_bytes())
         .await?;
+    socket.flush().await?;
     let auth = if version == 3 {
         socket.read_u32().await?
     } else {
@@ -134,31 +201,20 @@ async fn handshake(
             bail!("no supported authentication method")
         };
         socket.write_u8(choice).await?;
+        socket.flush().await?;
         u32::from(choice)
     };
     match auth {
         1 => {}
         2 => {
-            ensure!(
-                !password.is_empty(),
-                "VNC authentication requires a password"
-            );
-            let mut key = [0; 8];
-            let latin = password
-                .chars()
-                .map(|c| u8::try_from(c as u32))
-                .collect::<Result<Vec<_>, _>>()
-                .context("VNC password must be Latin-1")?;
-            for (dst, src) in key.iter_mut().zip(latin) {
-                *dst = src.reverse_bits();
-            }
-            let cipher = Des::new_from_slice(&key)?;
-            let mut challenge = [0; 16];
-            socket.read_exact(&mut challenge).await?;
+            let cipher = Des::new_from_slice(password.key()?)?;
+            let mut challenge = zeroize::Zeroizing::new([0; 16]);
+            socket.read_exact(&mut *challenge).await?;
             for block in challenge.chunks_exact_mut(8) {
                 cipher.encrypt_block(GenericArray::from_mut_slice(block));
             }
-            socket.write_all(&challenge).await?;
+            socket.write_all(&*challenge).await?;
+            socket.flush().await?;
         }
         _ => bail!("unsupported RFB authentication"),
     }
@@ -166,6 +222,7 @@ async fn handshake(
         ensure!(socket.read_u32().await? == 0, "VNC authentication failed");
     }
     socket.write_u8(1).await?;
+    socket.flush().await?;
     let width = socket.read_u16().await?;
     let height = socket.read_u16().await?;
     let format = bytes(socket, 16).await?;
@@ -206,18 +263,18 @@ async fn send(writer: &Writer, data: &[u8]) -> Result<()> {
     Ok(())
 }
 impl Link {
-    pub async fn open(endpoint: &Endpoint, password: &str, cfg: &Config) -> Result<Self> {
+    pub async fn open(endpoint: &Endpoint, password: &VncAuth, cfg: &Config) -> Result<Self> {
         Ok(Self::initialize(endpoint, password, cfg, None, false)
             .await?
             .0)
     }
     pub async fn snapshot(
         endpoint: &Endpoint,
-        password: &str,
+        password: &VncAuth,
         cfg: &Config,
         region: Option<Rect>,
     ) -> Result<(Frame, u64)> {
-        let (link, frame) = Self::initialize(endpoint, password, cfg, region, true).await?;
+        let (mut link, frame) = Self::initialize(endpoint, password, cfg, region, true).await?;
         let received = link.bytes.load(Ordering::Relaxed);
         link.close().await;
         Ok((
@@ -227,7 +284,7 @@ impl Link {
     }
     async fn initialize(
         endpoint: &Endpoint,
-        password: &str,
+        password: &VncAuth,
         cfg: &Config,
         scope: Option<Rect>,
         require_frame: bool,
@@ -251,50 +308,33 @@ impl Link {
                 "snapshot region is outside the desktop"
             );
         }
-        let state = Arc::new(Mutex::new(Live {
-            desktop,
-            frame: None,
-            leds: None,
-            clipboard: Clipboard::default(),
-            fence: false,
-            continuous: false,
-            failure: None,
-            connected: true,
-            capture: None,
-            resizes: 0,
-        }));
+        let (connection, updates) = ConnectionState::new(desktop);
+        let state = connection.live.clone();
         let (rx, tx) = tokio::io::split(socket);
         let writer = Arc::new(AsyncMutex::new(tx));
-        let (events, updates) = watch::channel(0);
-        let counted = BufReader::new(rx);
-        let (s, w) = (state.clone(), writer.clone());
-        let reader = tokio::spawn(async move {
-            let result = receive(counted, &w, &s, &events, surface, layout, scope).await;
-            let mut live = s.lock().unwrap();
-            live.connected = false;
-            live.frame = None;
-            live.capture = None;
-            live.leds = None;
-            live.clipboard = Clipboard::default();
-            live.failure = Some(
-                result
-                    .err()
-                    .map_or_else(|| "RFB stream closed".into(), |e| e.to_string()),
-            );
-            events.send_modify(|n| *n += 1);
-        });
+        let output = Arc::downgrade(&writer);
+        let budget = cfg.timeout;
+        let reader = tokio::spawn(connection.run(
+            BufReader::new(rx),
+            writer,
+            surface,
+            layout,
+            scope,
+            budget,
+        ));
         let link = Self {
             name,
             state,
-            writer,
+            writer: output,
             updates,
-            reader,
+            reader: Some(reader),
+            timeout: budget,
             bytes: count,
         };
         let frame = if desktop.area() > 0 || require_frame {
             match link.capture(scope, cfg.timeout).await {
                 Ok((frame, _)) => Some(frame),
-                Err(e) if require_frame || !link.state.lock().unwrap().connected => return Err(e),
+                Err(e) if require_frame || !link.state.lock().connected => return Err(e),
                 Err(_) => None,
             }
         } else {
@@ -304,11 +344,18 @@ impl Link {
         Ok((link, frame))
     }
     pub async fn send(&self, data: &[u8]) -> Result<()> {
-        send(&self.writer, data).await
+        let writer = self.writer.upgrade().context("RFB stream closed")?;
+        send(&writer, data).await
     }
-    pub async fn close(&self) {
-        self.reader.abort();
-        let _ = self.writer.lock().await.shutdown().await;
+    pub async fn close(&mut self) {
+        let writer = self.writer.upgrade();
+        if let Some(reader) = self.reader.take() {
+            reader.abort();
+            let _ = reader.await;
+        }
+        if let Some(writer) = writer {
+            let _ = timeout(self.timeout, async { writer.lock().await.shutdown().await }).await;
+        }
     }
     pub async fn capture(&self, region: Option<Rect>, duration: Duration) -> Result<(Frame, u64)> {
         let mut events = self.updates.clone();
@@ -317,7 +364,7 @@ impl Link {
             // RFB replies carry no request ID. Drain a timed-out request before issuing another.
             let (mut reply, area) = loop {
                 {
-                    let mut s = self.state.lock().unwrap();
+                    let mut s = self.state.lock();
                     ensure!(s.connected, "RFB connection closed");
                     if s.capture.is_none() {
                         let area = if s.desktop.area() == 0 {
@@ -347,12 +394,12 @@ impl Link {
                 tokio::select! {
                     biased;
                     result = &mut reply => return result.map_err(|_| {
-                        let live = self.state.lock().unwrap();
+                        let live = self.state.lock();
                         anyhow::anyhow!("{}", live.failure.as_deref().unwrap_or("RFB stream closed"))
                     }),
                     update = events.changed() => {
                         update.context("RFB stream closed")?;
-                        let live = self.state.lock().unwrap();
+                        let live = self.state.lock();
                         if let Some(r) = region.filter(|_| live.desktop.area() > 0) {
                             ensure!(live.desktop.contains(r), "capture outside resized desktop");
                         }
@@ -364,13 +411,9 @@ impl Link {
         .context("timed out waiting for a complete framebuffer update")?
     }
     pub async fn set_clipboard(&self, text: &str) -> Result<(&'static str, Option<u64>)> {
-        let ((data, encoding, deferred), epoch) = {
-            let mut s = self.state.lock().unwrap();
-            let epoch = s.clipboard.sent_generation;
-            (s.clipboard.set(text)?, epoch)
-        };
+        let (data, encoding, deferred) = self.state.lock().clipboard.set(text)?;
         self.send(&data).await?;
-        Ok((encoding, deferred.then_some(epoch)))
+        Ok((encoding, deferred))
     }
     pub async fn await_clipboard(&self, epoch: u64, duration: Duration) -> Result<bool> {
         let mut rx = self.updates.clone();
@@ -378,9 +421,9 @@ impl Link {
         timeout(duration, async {
             loop {
                 {
-                    let s = self.state.lock().unwrap();
+                    let s = self.state.lock();
                     ensure!(s.connected, "connection closed during clipboard delivery");
-                    if s.clipboard.sent_generation > epoch {
+                    if s.clipboard.delivered_offer == Some(epoch) {
                         return Ok::<_, anyhow::Error>(true);
                     }
                 }
@@ -391,150 +434,238 @@ impl Link {
         .unwrap_or(Ok(false))
     }
 }
+struct ProtocolReply {
+    data: Vec<u8>,
+    offer: Option<u64>,
+    block_after: bool,
+}
+impl ProtocolReply {
+    fn packet(data: Vec<u8>) -> Self {
+        Self {
+            data,
+            offer: None,
+            block_after: false,
+        }
+    }
+    async fn write(self, writer: &Writer, connection: &ConnectionState) -> Result<()> {
+        send(writer, &self.data).await?;
+        if let Some(id) = self.offer {
+            connection.live.lock().clipboard.delivered_offer = Some(id);
+            connection.events.send_replace(());
+        }
+        Ok(())
+    }
+}
+
+const MAX_PENDING_REPLIES: usize = 8;
+
+#[cfg(test)]
+#[path = "rfb_tests.rs"]
+mod tests;
+
 async fn receive<R: AsyncRead + Unpin>(
     mut r: R,
-    w: &Writer,
-    state: &State,
-    events: &watch::Sender<u64>,
+    writer: &Writer,
+    connection: &ConnectionState,
     mut surface: Surface,
     layout: crate::pixel::Layout,
     scope: Option<Rect>,
+    budget: Duration,
 ) -> Result<()> {
     let mut decoder = Decoder::new(layout);
+    let mut writes: VecDeque<Pin<Box<tokio::time::Timeout<_>>>> = VecDeque::new();
     loop {
-        match r.read_u8().await? {
-            0 => {
-                r.read_u8().await?;
-                let count = r.read_u16().await?;
-                let mut changes = Vec::new();
-                let mut resized = false;
-                for _ in 0..count {
-                    let x = r.read_u16().await? as u32;
-                    let y = r.read_u16().await? as u32;
-                    let width = r.read_u16().await? as u32;
-                    let height = r.read_u16().await? as u32;
-                    let encoding = r.read_i32().await?;
-                    let rect = Rect::new(x, y, width, height);
-                    match encoding {
-                        -224 => break,
-                        -232 => {}
-                        -239 => {
-                            bytes(
-                                &mut r,
-                                rect.area() * layout.stride
-                                    + width.div_ceil(8) as usize * height as usize,
-                            )
-                            .await?;
-                        }
-                        -223 => {
-                            surface = Surface::new(width, height)?;
-                            changes.clear();
-                            resized = true;
-                            let mut s = state.lock().unwrap();
-                            s.desktop = surface.bounds();
-                            s.resizes += 1;
-                            s.frame = None;
-                            if let Some(capture) = &mut s.capture {
-                                capture.coverage = Coverage::new(surface.bounds());
-                            }
-                        }
-                        LED_VM | -261 => {
-                            let bits = if encoding == LED_VM {
-                                r.read_u32().await?
-                            } else {
-                                r.read_u8().await? as u32
-                            };
-                            state.lock().unwrap().leds = Some(
-                                json!({"source":if encoding==LED_VM{"vmware"}else{"qemu"},"caps_lock":bits&4!=0,"num_lock":bits&2!=0,"scroll_lock":bits&1!=0}),
-                            );
-                        }
-                        _ => {
-                            ensure!(
-                                surface.bounds().contains(rect),
-                                "RFB rectangle outside the current desktop"
-                            );
-                            if encoding == 1 {
-                                let sx = r.read_u16().await? as u32;
-                                let sy = r.read_u16().await? as u32;
-                                surface.copy(rect, sx, sy)?;
-                            } else {
-                                let (pixels, name) = decoder.decode(&mut r, rect, encoding).await?;
-                                surface.put(rect, pixels, name)?;
-                            }
-                            changes.push(rect);
-                        }
-                    }
+        let next = read_message(
+            &mut r,
+            &connection.live,
+            &mut surface,
+            &mut decoder,
+            layout,
+            scope,
+        );
+        tokio::pin!(next);
+        let reply = loop {
+            let has_capacity = writes.len() < MAX_PENDING_REPLIES;
+            let Some(first) = writes.front_mut() else {
+                break next.await?;
+            };
+            tokio::select! {
+                biased;
+                done = first => {
+                    done.context("RFB protocol write timed out")??;
+                    writes.pop_front();
                 }
-                let frame = if scope.is_none() {
-                    surface.publish()
-                } else {
-                    surface.publish_region(scope)
-                };
-                let follow_up = {
-                    let mut s = state.lock().unwrap();
-                    if let Some(capture) = &mut s.capture {
-                        for change in &changes {
-                            capture.coverage.mark(*change);
-                        }
-                    }
-                    if let Some(frame) = frame {
-                        if s.capture
-                            .as_ref()
-                            .is_some_and(|pending| pending.coverage.complete())
-                        {
-                            let pending = s.capture.take().unwrap();
-                            let _ = pending.reply.send((frame.clone(), s.resizes));
-                        }
-                        s.frame = Some(frame);
-                    }
-                    if resized && s.capture.is_some() && s.desktop.area() > 0 {
-                        Some(s.desktop)
-                    } else {
-                        None
-                    }
-                };
-                if let Some(area) = follow_up {
-                    send(w, &request(area)).await?;
+                reply = &mut next, if has_capacity => break reply?,
+            }
+        };
+        if let Some(reply) = reply {
+            let block_after = reply.block_after;
+            let mut write = Box::pin(timeout(budget, reply.write(writer, connection)));
+            if writes.is_empty()
+                && let Some(done) = write.as_mut().now_or_never()
+            {
+                done.context("RFB protocol write timed out")??;
+            } else {
+                writes.push_back(write);
+            }
+            if block_after {
+                while let Some(write) = writes.pop_front() {
+                    write.await.context("RFB protocol write timed out")??;
                 }
             }
-            1 => {
-                r.read_u8().await?;
-                r.read_u16().await?;
-                let n = r.read_u16().await?;
-                bytes(&mut r, n as usize * 6).await?;
-            }
-            2 => {}
-            3 => {
-                bytes(&mut r, 3).await?;
-                let len = r.read_i32().await?;
-                let n = len.unsigned_abs() as usize;
-                ensure!(n <= LIMIT + 65536, "clipboard message exceeds limit");
-                let data = bytes(&mut r, n).await?;
-                let answer = state.lock().unwrap().clipboard.incoming(len < 0, &data)?;
-                if let Some(data) = answer {
-                    send(w, &data).await?;
-                }
-            }
-            150 => state.lock().unwrap().continuous = true,
-            248 => {
-                bytes(&mut r, 3).await?;
-                let flags = r.read_u32().await?;
-                let len = r.read_u8().await?;
-                ensure!(len <= 64, "invalid fence payload");
-                let payload = bytes(&mut r, len.into()).await?;
-                state.lock().unwrap().fence = true;
-                if flags & 0x8000_0000 != 0 {
-                    let mut packet = vec![248, 0, 0, 0];
-                    packet.extend((flags & 3).to_be_bytes());
-                    packet.push(len);
-                    packet.extend(payload);
-                    send(w, &packet).await?;
-                }
-            }
-            msg => bail!("unrecognized RFB server message {msg}"),
         }
-        events.send_modify(|n| *n += 1);
+        connection.events.send_replace(());
     }
+}
+
+async fn read_message<R: AsyncRead + Unpin>(
+    r: &mut R,
+    state: &State,
+    surface: &mut Surface,
+    decoder: &mut Decoder,
+    layout: crate::pixel::Layout,
+    scope: Option<Rect>,
+) -> Result<Option<ProtocolReply>> {
+    match r.read_u8().await? {
+        0 => {
+            r.read_u8().await?;
+            let count = r.read_u16().await?;
+            let mut changes = Vec::new();
+            let mut resized = false;
+            for _ in 0..count {
+                let x = r.read_u16().await? as u32;
+                let y = r.read_u16().await? as u32;
+                let width = r.read_u16().await? as u32;
+                let height = r.read_u16().await? as u32;
+                let encoding = r.read_i32().await?;
+                let rect = Rect::new(x, y, width, height);
+                match encoding {
+                    -224 => break,
+                    -232 => {}
+                    -239 => {
+                        bytes(
+                            r,
+                            rect.area() * layout.stride
+                                + width.div_ceil(8) as usize * height as usize,
+                        )
+                        .await?;
+                    }
+                    -223 => {
+                        *surface = Surface::new(width, height)?;
+                        changes.clear();
+                        resized = true;
+                        let mut s = state.lock();
+                        s.desktop = surface.bounds();
+                        s.resizes += 1;
+                        s.frame = None;
+                        if let Some(capture) = &mut s.capture {
+                            capture.coverage = Coverage::new(surface.bounds());
+                        }
+                    }
+                    LED_VM | -261 => {
+                        let bits = if encoding == LED_VM {
+                            r.read_u32().await?
+                        } else {
+                            r.read_u8().await? as u32
+                        };
+                        state.lock().leds = Some(
+                            json!({"source":if encoding==LED_VM{"vmware"}else{"qemu"},"caps_lock":bits&4!=0,"num_lock":bits&2!=0,"scroll_lock":bits&1!=0}),
+                        );
+                    }
+                    _ => {
+                        ensure!(
+                            surface.bounds().contains(rect),
+                            "RFB rectangle outside the current desktop"
+                        );
+                        if encoding == 1 {
+                            let sx = r.read_u16().await? as u32;
+                            let sy = r.read_u16().await? as u32;
+                            surface.copy(rect, sx, sy)?;
+                        } else {
+                            let (pixels, name) = decoder.decode(r, rect, encoding).await?;
+                            surface.put(rect, pixels, name)?;
+                        }
+                        changes.push(rect);
+                    }
+                }
+            }
+            let frame = if scope.is_none() {
+                surface.publish()
+            } else {
+                surface.publish_region(scope)
+            };
+            let follow_up = {
+                let mut s = state.lock();
+                if let Some(capture) = &mut s.capture {
+                    for change in &changes {
+                        capture.coverage.mark(*change);
+                    }
+                }
+                if let Some(frame) = frame {
+                    if s.capture
+                        .as_ref()
+                        .is_some_and(|pending| pending.coverage.complete())
+                    {
+                        let pending = s.capture.take().unwrap();
+                        let _ = pending.reply.send((frame.clone(), s.resizes));
+                    }
+                    s.frame = Some(frame);
+                }
+                if resized && s.capture.is_some() && s.desktop.area() > 0 {
+                    Some(s.desktop)
+                } else {
+                    None
+                }
+            };
+            if let Some(area) = follow_up {
+                return Ok(Some(ProtocolReply::packet(request(area))));
+            }
+        }
+        1 => {
+            r.read_u8().await?;
+            r.read_u16().await?;
+            let n = r.read_u16().await?;
+            bytes(r, n as usize * 6).await?;
+        }
+        2 => {}
+        3 => {
+            bytes(r, 3).await?;
+            let len = r.read_i32().await?;
+            let n = len.unsigned_abs() as usize;
+            ensure!(n <= LIMIT + 65536, "clipboard message exceeds limit");
+            let data = bytes(r, n).await?;
+            let answer = state.lock().clipboard.incoming(len < 0, &data)?;
+            if let Some((data, offer)) = answer {
+                return Ok(Some(ProtocolReply {
+                    data,
+                    offer,
+                    block_after: false,
+                }));
+            }
+        }
+        150 => state.lock().continuous = true,
+        248 => {
+            bytes(r, 3).await?;
+            let flags = r.read_u32().await?;
+            let len = r.read_u8().await?;
+            ensure!(len <= 64, "invalid fence payload");
+            let payload = bytes(r, len.into()).await?;
+            state.lock().fence = true;
+            if flags & 0x8000_0000 != 0 {
+                let mut packet = vec![248, 0, 0, 0];
+                packet.extend((flags & 3).to_be_bytes());
+                packet.push(len);
+                packet.extend(payload);
+                return Ok(Some(ProtocolReply {
+                    data: packet,
+                    offer: None,
+                    block_after: flags & 2 != 0,
+                }));
+            }
+        }
+        msg => bail!("unrecognized RFB server message {msg}"),
+    }
+    Ok(None)
 }
 pub fn pointer(x: u32, y: u32, mask: u8) -> Vec<u8> {
     let mut out = vec![5, mask];

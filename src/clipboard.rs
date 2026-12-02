@@ -15,7 +15,8 @@ pub struct Clipboard {
     pub enabled: bool,
     pub received: Option<String>,
     pub encoding: Option<&'static str>,
-    pub sent_generation: u64,
+    offer_id: u64,
+    pub delivered_offer: Option<u64>,
     actions: u32,
     max_size: usize,
     offer: Option<Vec<u8>>,
@@ -77,7 +78,7 @@ fn unzip(data: &[u8]) -> Result<Vec<u8>> {
     }
 }
 impl Clipboard {
-    pub fn set(&mut self, text: &str) -> Result<(Vec<u8>, &'static str, bool)> {
+    pub fn set(&mut self, text: &str) -> Result<(Vec<u8>, &'static str, Option<u64>)> {
         ensure!(
             text.len() <= LIMIT && !text.contains('\0'),
             "clipboard text exceeds the limit or contains NUL"
@@ -87,7 +88,7 @@ impl Clipboard {
                 .chars()
                 .map(|c| u8::try_from(c as u32))
                 .collect::<Result<Vec<_>, _>>()?;
-            return Ok((packet(&data, false), "iso-8859-1", false));
+            return Ok((packet(&data, false), "iso-8859-1", None));
         }
         let mut data = text
             .replace("\r\n", "\n")
@@ -110,12 +111,15 @@ impl Clipboard {
             action(NOTIFY | TEXT, &[])
         };
         self.offer = Some(data);
-        if immediate {
-            self.sent_generation += 1;
-        }
-        Ok((frame, "utf-8", !immediate))
+        self.offer_id = self.offer_id.wrapping_add(1);
+        self.delivered_offer = None;
+        Ok((frame, "utf-8", (!immediate).then_some(self.offer_id)))
     }
-    pub fn incoming(&mut self, extended: bool, data: &[u8]) -> Result<Option<Vec<u8>>> {
+    pub fn incoming(
+        &mut self,
+        extended: bool,
+        data: &[u8],
+    ) -> Result<Option<(Vec<u8>, Option<u64>)>> {
         if !extended {
             ensure!(data.len() <= LIMIT, "clipboard exceeds size limit");
             self.offer = None;
@@ -136,15 +140,21 @@ impl Clipboard {
             if flags & TEXT != 0 {
                 self.max_size = u32::from_be_bytes(body[..4].try_into()?) as usize;
             }
-            return Ok(Some(action(
-                CAPS | REQUEST | PEEK | NOTIFY | PROVIDE | TEXT,
-                &(LIMIT as u32).to_be_bytes(),
+            return Ok(Some((
+                action(
+                    CAPS | REQUEST | PEEK | NOTIFY | PROVIDE | TEXT,
+                    &(LIMIT as u32).to_be_bytes(),
+                ),
+                None,
             )));
         }
         let response = match flags & 0xff00_0000 {
-            REQUEST if flags & TEXT != 0 && self.offer.is_some() => {
-                self.sent_generation += 1;
-                Some(provide(self.offer.as_ref().unwrap())?)
+            REQUEST if flags & TEXT != 0 => {
+                return self
+                    .offer
+                    .as_ref()
+                    .map(|data| Ok((provide(data)?, Some(self.offer_id))))
+                    .transpose();
             }
             PEEK => Some(action(NOTIFY | u32::from(self.offer.is_some()), &[])),
             NOTIFY if flags & TEXT != 0 => Some(action(REQUEST | TEXT, &[])),
@@ -170,7 +180,7 @@ impl Clipboard {
             }
             _ => None,
         };
-        Ok(response)
+        Ok(response.map(|data| (data, None)))
     }
 }
 #[cfg(test)]
@@ -185,12 +195,13 @@ mod tests {
         caps.extend(1u32.to_be_bytes());
         sender.incoming(true, &caps).unwrap();
         let (_, _, deferred) = sender.set("é\n中").unwrap();
-        assert!(deferred);
-        let provided = sender
+        assert!(deferred.is_some());
+        let (provided, delivery) = sender
             .incoming(true, &(REQUEST | TEXT).to_be_bytes())
             .unwrap()
             .unwrap();
-        assert_eq!(sender.sent_generation, 1);
+        assert_eq!(delivery, deferred);
+        assert_eq!(sender.delivered_offer, None);
         sender.incoming(true, &provided[8..]).unwrap();
         assert_eq!(sender.received.as_deref(), Some("é\n中"));
         assert!(

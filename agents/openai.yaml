@@ -1,0 +1,4 @@
+interface:
+  display_name: "VMware VNC"
+  short_description: "Observe and operate a virtual desktop through VNC"
+  default_prompt: "Connect to the selected desktop and verify the result on screen."

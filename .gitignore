@@ -1,0 +1,8 @@
+/.local/
+/target/
+/dist/
+/screenshot.png
+/screenshot.jpg
+/wait-result.png
+/wait-result.jpg
+/vnc-inspection/

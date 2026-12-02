@@ -1,0 +1,71 @@
+# 接入与配置
+
+下载并解压 Windows x64 便携包，保留 `helpers` 和 `scripts` 目录。在解压目录打开 PowerShell，运行以下命令可检查程序并获取第一张截图。请替换实际的 VNC 地址和端口；需要口令时加上 `--ask-password`。
+
+```powershell
+.\vmware-vnc.exe doctor
+.\vmware-vnc.exe screenshot --host 127.0.0.1 --port 5900 --output desktop.png
+```
+
+## 接入 AI 助手
+
+在支持 MCP stdio 与图片结果的宿主中，将进程命令设为解压后的 `vmware-vnc.exe`，参数设为 `mcp`。PowerShell 7 可运行 `.\scripts\Get-McpConfig.ps1 -Format StdioJson` 打印启动参数，或用 `-Format CodexToml` 生成 Codex 示例。脚本只将结果输出到终端。
+
+使用 `vnc_connect` 连接后先调用 `vnc_screenshot`。每个具名桌面使用独立的 `session_id`，后续操作同时传入当次连接返回的 `connection_id`。CLI 的每次调用各自建立连接。
+
+## 环境变量
+
+| 环境变量 | 默认值及含义 |
+| --- | --- |
+| `VNC_HOST`、`VNC_PORT` | 可选的默认主机和端口 |
+| `VNC_URL` | 也可指定 `vnc://`、`vnc+tls://`、`ws://` 或 `wss://` 地址 |
+| `VNC_TLS_CA_FILE` | 额外信任的 PEM 证书文件，限当前连接器 |
+| `VNC_PASSWORD_ENV` | 默认读取 `VNC_PASSWORD` |
+| `VNC_TIMEOUT`、`VNC_ACTION_TIMEOUT` | 网络等待默认 15 秒。同会话的普通操作最多排队 20 秒，开始执行后另有 20 秒。画面条件等待使用调用指定的采样期限。 |
+| `VNC_SCREENSHOT_MODE` | `auto` 先尝试刷新，必要时使用共享短连接。另有 `refresh` 和 `fresh` |
+| `VNC_ENCODING` | `auto` 协商无损编码。可指定 `raw`、`hextile`、`tight`、`zrle` |
+| `VNC_MAX_SESSIONS`、`VNC_MAX_PENDING` | 4 个桌面，每个会话 16 个未完成调用 |
+| `VNC_IDLE_TIMEOUT` | 空闲 300 秒回收，0 关闭自动回收 |
+| `VNC_PROFILES_FILE` | 可选 TOML 路径。空字符串关闭发现。Windows 默认查找本用户的 `vmware-vnc/profiles.toml` |
+| `VNC_VMRUN_PATH` | 官方 vmrun 可执行文件的可选路径，仅来宾通道使用 |
+
+## 可选来宾文本输入
+
+如果 VNC 服务端支持扩展 Unicode 剪贴板，`method=clipboard` 可在相应会话内提交文本。普通 RFB 剪贴板能传输 Latin-1。只想设置剪贴板内容时使用 `clipboard-set`。需要走 VMware Tools 的场景可以绑定来宾配置。将 VMX 路径换成实际文件，来宾临时目录应位于来宾内部。
+
+```toml
+version = 1
+
+[profiles.desktop]
+host = "127.0.0.1"
+port = 5900
+vmx = "machines/desktop.vmx"
+guest_os = "windows"
+guest_temp_dir = 'C:\Windows\Temp'
+username_env = "DESKTOP_GUEST_USER"
+password_env = "DESKTOP_GUEST_PASSWORD"
+```
+
+在 Windows 宿主上也可用 `windows_credential_target` 指定已有的凭据管理器条目，取代用户名和密码环境变量。VMX 加密口令可单独指定 `vm_password_env`。配置公开列表只显示绑定端点、系统和凭据类型。Linux x86_64 来宾可选择 `clipboard_backend = "x11"` 或 `"wayland"`，并按会话设置 `display`、`xauthority` 或 `wayland_display`；来宾需要相应的剪贴板工具。Windows 来宾助手通过系统 Unicode 剪贴板回读。
+
+## CLI 示例
+
+```powershell
+.\vmware-vnc.exe inspect --host 127.0.0.1 --port 5900 --point 120 80 --output-dir evidence
+.\vmware-vnc.exe type-keys "123" --host 127.0.0.1 --port 5900
+.\vmware-vnc.exe text --profile desktop --text-file message.txt --focus 320 180
+.\vmware-vnc.exe wait-for --host 127.0.0.1 --port 5900 --condition matches --reference-file expected.png --output observed.png
+```
+
+CLI 在画面条件超时时返回退出码 3，同时输出最后一次有效采样。网络或操作错误返回非零退出码。具名 MCP 会话可连续持有按键，CLI 的一次性连接会在命令结束时清理。
+
+要在决策前后核对同一控件，可保存一个包含目标点的原始 PNG，再用相同桌面坐标调用条件点击。下例比较整块 140 × 54 区域，完全匹配时在 (730, 425) 发送一次点击。
+
+```powershell
+.\vmware-vnc.exe screenshot --host 127.0.0.1 --port 5900 --region 700 400 140 54 --output button.png
+.\vmware-vnc.exe click-if-matches 730 425 --host 127.0.0.1 --port 5900 --reference-file button.png --region 700 400 140 54
+```
+
+返回的 `click_sent` 表示是否发送点击。先比对目标，匹配后移动指针，再比对悬停后的画面。若第二次比对发现变化，`pointer_positioned` 为真，`click_sent` 为假。区域变化时退出码为 3，网络、坐标或参考图错误时返回常规错误。使用 CLI 时，由调用方保证文件来自同一桌面和同一区域。MCP 的参考标识则与当前连接绑定。画面在最后采样与来宾处理鼠标事件之间仍可能变化。
+
+输出文件的 `saved_sha256` 是编码后文件内容的 SHA-256。使用 `inspect --unique --output-dir <目录>` 可以为每次采样独立发布整组图像，适合并发调用和保留多帧。复用固定目录时，以本次响应的 `saved` 清单选择图像。

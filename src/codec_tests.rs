@@ -1,0 +1,255 @@
+use crate::{
+    codec::Decoder,
+    frame::{Rect, Surface},
+};
+use flate2::{Compression, write::ZlibEncoder};
+use std::io::Write;
+fn packed(data: &[u8]) -> Vec<u8> {
+    let mut z = ZlibEncoder::new(Vec::new(), Compression::default());
+    z.write_all(data).unwrap();
+    z.finish().unwrap()
+}
+#[tokio::test]
+async fn negotiated_lossless_pixel_formats() {
+    let pixels = [[17, 91, 203], [120, 22, 57]];
+    let raw = [203, 91, 17, 0, 57, 22, 120, 0];
+    let n = Rect::full(2, 1);
+    let mut decoder = Decoder::default();
+    assert_eq!(
+        decoder.decode(&mut raw.as_slice(), n, 0).await.unwrap().0,
+        pixels
+    );
+    let mut hex = vec![1];
+    hex.extend(raw);
+    assert_eq!(
+        decoder.decode(&mut hex.as_slice(), n, 5).await.unwrap().0,
+        pixels
+    );
+    let sub = [2 | 8 | 16, 203, 91, 17, 0, 1, 57, 22, 120, 0, 0x10, 0];
+    assert_eq!(
+        decoder.decode(&mut sub.as_slice(), n, 5).await.unwrap().0,
+        pixels
+    );
+    let palette = packed(&[2, 203, 91, 17, 57, 22, 120, 0x40]);
+    let mut zrle = (palette.len() as u32).to_be_bytes().to_vec();
+    zrle.extend(palette);
+    assert_eq!(
+        decoder.decode(&mut zrle.as_slice(), n, 16).await.unwrap().0,
+        pixels
+    );
+    let tight = [0, 17, 91, 203, 120, 22, 57];
+    assert_eq!(
+        decoder.decode(&mut tight.as_slice(), n, 7).await.unwrap().0,
+        pixels
+    );
+    let palette = [0x40, 1, 1, 17, 91, 203, 120, 22, 57, 0x40];
+    assert_eq!(
+        decoder
+            .decode(&mut palette.as_slice(), n, 7)
+            .await
+            .unwrap()
+            .0,
+        pixels
+    );
+    let fill = [0x80, 17, 91, 203];
+    assert_eq!(
+        decoder.decode(&mut fill.as_slice(), n, 7).await.unwrap().0,
+        [[17, 91, 203]; 2]
+    );
+    assert!(decoder.decode(&mut [0x90].as_slice(), n, 7).await.is_err());
+}
+#[tokio::test]
+async fn compressed_stream_bounds_and_palettes() {
+    let colors: Vec<u8> = (0..18).collect();
+    let block = packed(&colors);
+    let mut wire = vec![0, block.len() as u8];
+    wire.extend(&block);
+    let mut decoder = Decoder::default();
+    let r = Rect::full(3, 2);
+    assert_eq!(
+        decoder
+            .decode(&mut wire.as_slice(), r, 7)
+            .await
+            .unwrap()
+            .0
+            .as_flattened(),
+        colors
+    );
+    let oversize = packed(&[45; 128]);
+    let mut wrong = vec![1, oversize.len() as u8];
+    wrong.extend(oversize);
+    assert!(decoder.decode(&mut wrong.as_slice(), r, 7).await.is_err());
+    let bogus = [2 | 8 | 16, 0, 0, 0, 0, 1, 1, 2, 3, 0, 0xff, 0xff];
+    assert!(decoder.decode(&mut bogus.as_slice(), r, 5).await.is_err());
+}
+#[test]
+fn incomplete_copy_source_and_resize_never_publish_unknown_pixels() {
+    let mut plane = Surface::new(3, 1).unwrap();
+    plane
+        .put(Rect::new(0, 0, 1, 1), vec![[1, 4, 7]], "raw")
+        .unwrap();
+    plane.copy(Rect::new(1, 0, 1, 1), 2, 0).unwrap();
+    assert!(plane.publish().is_none());
+    plane.copy(Rect::new(2, 0, 1, 1), 0, 0).unwrap();
+    plane.copy(Rect::new(1, 0, 1, 1), 2, 0).unwrap();
+    assert_eq!(
+        plane.publish().unwrap().image.as_raw(),
+        &vec![1, 4, 7, 1, 4, 7, 1, 4, 7]
+    );
+    assert!(Surface::new(65535, 65535).is_err());
+}
+
+#[tokio::test]
+async fn rgb565_and_high_byte_compact_pixels_follow_server_layout() {
+    use crate::pixel::Layout;
+    let rgb565 = Layout::parse(&[16, 16, 0, 1, 0, 31, 0, 63, 0, 31, 11, 5, 0, 0, 0, 0]).unwrap();
+    let mut d = Decoder::new(rgb565);
+    let r = Rect::full(1, 1);
+    for (encoding, data) in [
+        (0, vec![0xc7, 0x62]),
+        (5, vec![1, 0xc7, 0x62]),
+        (7, vec![0x80, 0xc7, 0x62]),
+    ] {
+        assert_eq!(
+            d.decode(&mut data.as_slice(), r, encoding).await.unwrap().0,
+            [[99, 89, 58]]
+        );
+    }
+    let upper = Layout::parse(&[32, 24, 1, 1, 0, 255, 0, 255, 0, 255, 24, 16, 8, 0, 0, 0]).unwrap();
+    assert_eq!(upper.compact(&[15, 23, 102]), [15, 23, 102]);
+    assert_eq!(upper.pixel(&[15, 23, 102, 0]), [15, 23, 102]);
+    assert!(Layout::parse(&[0; 16]).is_err());
+}
+
+#[test]
+fn overlapping_copy_and_partial_updates_preserve_published_snapshots() {
+    let desktop = Rect::full(7, 5);
+    let pattern: Vec<[u8; 3]> = (0..35).map(|i| [i * 3, 247 - i, i % 4]).collect();
+    for (source, destination) in [
+        ((0, 0), Rect::new(1, 0, 6, 5)),
+        ((1, 0), Rect::new(0, 0, 6, 5)),
+        ((0, 0), Rect::new(1, 1, 6, 4)),
+        ((1, 1), Rect::new(0, 0, 6, 4)),
+    ] {
+        let mut surface = Surface::new(7, 5).unwrap();
+        surface.put(desktop, pattern.clone(), "raw").unwrap();
+        let first = surface.publish().unwrap();
+        surface.copy(destination, source.0, source.1).unwrap();
+        let second = surface.publish().unwrap();
+        surface
+            .put(Rect::new(0, 0, 1, 1), vec![[255; 3]], "raw")
+            .unwrap();
+        let third = surface.publish().unwrap();
+        surface.put(desktop, vec![[0; 3]; 35], "tight").unwrap();
+        let last = surface.publish().unwrap();
+        assert_eq!(first.image.as_raw(), pattern.as_flattened());
+        for (x, y, pixel) in second.image.enumerate_pixels() {
+            let (sx, sy) = if destination.has(x, y) {
+                (source.0 + x - destination.x, source.1 + y - destination.y)
+            } else {
+                (x, y)
+            };
+            assert_eq!(pixel.0, pattern[(sy * 7 + sx) as usize]);
+            let patched = if (x, y) == (0, 0) { [255; 3] } else { pixel.0 };
+            assert_eq!(third.image.get_pixel(x, y).0, patched);
+        }
+        assert!(last.image.as_raw().iter().all(|&b| b == 0));
+    }
+}
+
+#[test]
+fn partial_coverage_follows_overlapping_copy_with_unknown_source_pixels() {
+    let mut surface = Surface::new(6, 1).unwrap();
+    surface
+        .put(Rect::new(1, 0, 2, 1), vec![[1; 3], [2; 3]], "raw")
+        .unwrap();
+    surface.copy(Rect::new(1, 0, 4, 1), 0, 0).unwrap();
+    assert!(
+        surface
+            .publish_region(Some(Rect::new(1, 0, 2, 1)))
+            .is_none()
+    );
+    let known = surface.publish_region(Some(Rect::new(2, 0, 2, 1))).unwrap();
+    assert_eq!(known.image.get_pixel(2, 0).0, [1; 3]);
+    assert_eq!(known.image.get_pixel(3, 0).0, [2; 3]);
+    surface.copy(Rect::new(0, 0, 2, 1), 2, 0).unwrap();
+    surface.copy(Rect::new(4, 0, 2, 1), 0, 0).unwrap();
+    let full = surface.publish().unwrap();
+    assert_eq!(
+        full.image.as_raw(),
+        [[1; 3], [2; 3], [1; 3], [2; 3], [1; 3], [2; 3]].as_flattened()
+    );
+}
+
+#[test]
+fn bulk_raw_unpacks_each_channel_order_and_endian_independently() {
+    use crate::pixel::Layout;
+    let rgb = [[255u8, 0, 129], [37, 197, 206], [0, 255, 4]];
+    for shift in [[16, 8, 0], [0, 8, 16], [24, 16, 8], [8, 16, 24], [16, 0, 8]] {
+        for endian in [0, 1] {
+            let layout = Layout::parse(&[
+                32, 24, endian, 1, 0, 255, 0, 255, 0, 255, shift[0], shift[1], shift[2], 0, 0, 0,
+            ])
+            .unwrap();
+            let data: Vec<_> = rgb
+                .iter()
+                .flat_map(|p| {
+                    let word = (u32::from(p[0]) << shift[0])
+                        | (u32::from(p[1]) << shift[1])
+                        | (u32::from(p[2]) << shift[2]);
+                    if endian == 1 {
+                        word.to_be_bytes()
+                    } else {
+                        word.to_le_bytes()
+                    }
+                })
+                .collect();
+            assert_eq!(layout.raw_pixels(&data), rgb);
+            let compact: Vec<_> = data
+                .chunks_exact(4)
+                .flat_map(|pixel| {
+                    let skip = if shift.contains(&24) { 0 } else { 3 };
+                    let skip = if endian == 1 { 3 - skip } else { skip };
+                    pixel
+                        .iter()
+                        .enumerate()
+                        .filter_map(move |(n, value)| (n != skip).then_some(*value))
+                })
+                .collect();
+            assert_eq!(layout.compact_pixels(&compact), rgb);
+        }
+    }
+}
+
+#[test]
+fn comparison_and_external_roi_keep_exact_desktop_coordinates() {
+    use crate::picture::Shot;
+    use image::{ImageFormat, Rgb, RgbImage};
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("reference.png");
+    let region = Rect::new(4, 2, 3, 2);
+    let desktop = Rect::full(8, 6);
+    let mut pixels = RgbImage::from_fn(3, 2, |x, y| Rgb([(x + 7 * y) as u8, 70, 255]));
+    pixels.save_with_format(&file, ImageFormat::Png).unwrap();
+    let before = Shot::external(&file, desktop, region).unwrap();
+    pixels[(1, 1)].0[1] += 7;
+    pixels[(2, 0)].0[0] += 128;
+    pixels.save_with_format(&file, ImageFormat::Png).unwrap();
+    let after = Shot::external(&file, desktop, region).unwrap();
+    assert!(Shot::external(&file, desktop, Rect::new(4, 2, 2, 3)).is_err());
+    assert!(Shot::external(&file, desktop, Rect::new(7, 5, 3, 2)).is_err());
+    for (threshold, count, bounds) in [
+        (0, 2, serde_json::json!([5, 2, 7, 4])),
+        (7, 1, serde_json::json!([6, 2, 7, 3])),
+        (128, 0, serde_json::Value::Null),
+    ] {
+        let diff = after.difference(&before, threshold).unwrap();
+        assert_eq!(diff["max_channel_difference"], 128);
+        assert_eq!(diff["changed_pixels"], count);
+        assert_eq!(diff["changed_bbox"], bounds);
+        assert_eq!(diff["total_pixels"], 6);
+    }
+    let same = before.difference(&before, 0).unwrap();
+    assert_eq!(same["changed_pixels"], 0);
+    assert_eq!(same["max_channel_difference"], 0);
+}

@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/OvOyezi/VMware_VNC/releases/tag/v1.0.1">v1.0.1 发行说明与校验文件</a> ·
+  <a href="https://github.com/OvOyezi/VMware_VNC/releases/tag/v1.0.1">v1.0.1 发行说明</a> ·
   <a href="references/setup.md">接入指南</a> ·
   <a href="docs/COMPATIBILITY.md">支持范围</a>
 </p>

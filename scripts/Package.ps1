@@ -32,8 +32,6 @@ try {
     $tempZip="$stage.zip"
     [IO.Compression.ZipFile]::CreateFromDirectory($stage,$tempZip,[IO.Compression.CompressionLevel]::Optimal,$false)
     [IO.File]::Move($tempZip,$zip,$true)
-    $hash=(Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
-    "$hash  $stem.zip" | Set-Content -LiteralPath (Join-Path $OutputDirectory 'SHA256SUMS.txt') -Encoding ascii
     Get-Item -LiteralPath $zip | Select-Object -ExpandProperty FullName
 } finally {
     $resolved=[IO.Path]::GetFullPath($stage)

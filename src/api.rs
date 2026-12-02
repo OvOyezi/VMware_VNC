@@ -45,20 +45,41 @@ impl Fields for Value {
 pub struct Spec {
     pub description: &'static str,
     pub schema: Value,
+    defaults: Map<String, Value>,
+}
+fn geometry_schema(names: &[&str]) -> Value {
+    let mut properties = Map::new();
+    for &name in names {
+        let (minimum, description) = match name {
+            "width" | "height" => (1, "Size in pixels, at least 1."),
+            _ => (0, "Native desktop coordinate, 0 or greater."),
+        };
+        properties.insert(
+            name.into(),
+            json!({"type":"integer","minimum":minimum,"description":description}),
+        );
+    }
+    json!({"type":"object","properties":properties,"required":names})
 }
 fn field(name: &str) -> Value {
     let string = |d: &str| json!({"type":"string","default":d});
     let int = |n: i64| json!({"type":"integer","default":n});
     let number = |x: f64| json!({"type":"number","default":x});
     let choice = |v: &[&str], d: &str| json!({"type":"string","enum":v,"default":d});
-    let maybe = |s: Value| json!({"anyOf":[s,{"type":"null"}],"default":null});
+    let maybe = |mut schema: Value| {
+        schema["default"] = Value::Null;
+        schema
+    };
     match name {
         "text" | "key" | "direction" => json!({"type":"string"}),
         "x" | "y" | "x1" | "y1" | "x2" | "y2" => json!({"type":"integer"}),
         "host" | "url" | "password" | "profile" => string(""),
         "session_id" => string("default"),
         "button" => string("left"),
-        "frame_id" | "reference_id" | "connection_id" => maybe(json!({"type":"string"})),
+        "connection_id" => maybe(
+            json!({"type":"string","description":"Use the ID returned by vnc_connect for this named session."}),
+        ),
+        "frame_id" | "reference_id" => maybe(json!({"type":"string"})),
         "focus_x" | "focus_y" => maybe(json!({"type":"integer"})),
         "expect_caps_lock" => maybe(json!({"type":"boolean"})),
         "entry_mode" => choice(&["direct", "richedit-hex", "gtk-hex"], "direct"),
@@ -79,10 +100,10 @@ fn field(name: &str) -> Value {
         "interval" => number(0.25),
         "stable_for" => number(0.5),
         "max_changed_ratio" => number(0.001),
-        "region" | "detail_region" => maybe(json!({"$ref":"#/$defs/ScreenshotRegion"})),
-        "points" => maybe(json!({"type":"array","items":{"$ref":"#/$defs/PixelPoint"}})),
+        "region" | "detail_region" => maybe(geometry_schema(&["x", "y", "width", "height"])),
+        "points" => maybe(json!({"type":"array","items":geometry_schema(&["x", "y"])})),
         "keyboard_fields" => maybe(
-            json!({"type":"array","minItems":1,"items":{"type":"string","enum":["caps_lock","num_lock","scroll_lock","ime_name","ime_mode","character_width","composition"]}}),
+            json!({"type":"array","minItems":1,"description":"Select at least one keyboard indicator.","items":{"type":"string","enum":["caps_lock","num_lock","scroll_lock","ime_name","ime_mode","character_width","composition"]}}),
         ),
         _ => unreachable!(),
     }
@@ -122,12 +143,12 @@ pub fn tools() -> BTreeMap<String, Spec> {
         ),
         (
             "screenshot",
-            "Capture current native pixels. Use remember to retain a comparison image.",
+            "Capture native pixels as PNG or JPEG. Open the returned image or attachment before choosing coordinates. Use remember to retain a comparison image.",
             "image_format quality region remember",
         ),
         (
             "inspect",
-            "Read exact RGB values, compare a reference, or inspect keyboard indicators.",
+            "Read exact RGB values or compare a reference. Request keyboard_fields in a separate call from pixel comparisons.",
             "region reference_id points detail_region zoom pixel_threshold frame_id keyboard_fields",
         ),
         (
@@ -202,6 +223,7 @@ pub fn tools() -> BTreeMap<String, Spec> {
         ),
     ] {
         let mut props = Map::new();
+        let mut defaults = Map::new();
         let mut required = Vec::new();
         let target = if matches!(
             op,
@@ -222,34 +244,22 @@ pub fn tools() -> BTreeMap<String, Spec> {
             if op == "type" && k == "delay_ms" {
                 f["minimum"] = 0.into();
                 f["maximum"] = 0.into();
+                f["description"] =
+                    "Use 0 for clipboard paste. Use vnc_type_keys for delayed key input.".into();
             }
-            if f.get("default").is_none() {
+            if let Some(default) = f.get("default").cloned() {
+                if default.is_null() {
+                    f.as_object_mut().unwrap().remove("default");
+                }
+                defaults.insert(k.into(), default);
+            } else {
                 required.push(k);
             }
             props.insert(k.into(), f);
         }
-        let mut defs = Map::new();
-        if props.contains_key("region") {
-            let mut components = Map::new();
-            for k in ["x", "y", "width", "height"] {
-                let bound = if matches!(k, "width" | "height") {
-                    "exclusiveMinimum"
-                } else {
-                    "minimum"
-                };
-                components.insert(k.into(), json!({"type":"integer",(bound):0}));
-            }
-            defs.insert("ScreenshotRegion".into(),json!({"type":"object","properties":components,"required":["x","y","width","height"]}));
-        }
-        if props.contains_key("points") {
-            defs.insert("PixelPoint".into(),json!({"type":"object","properties":{"x":{"type":"integer","minimum":0},"y":{"type":"integer","minimum":0}},"required":["x","y"]}));
-        }
         let mut schema = json!({"type":"object","properties":props});
         if !required.is_empty() {
             schema["required"] = json!(required);
-        }
-        if !defs.is_empty() {
-            schema["$defs"] = Value::Object(defs);
         }
         if matches!(
             op,
@@ -262,27 +272,21 @@ pub fn tools() -> BTreeMap<String, Spec> {
             Spec {
                 description,
                 schema,
+                defaults,
             },
         );
     }
     out
 }
-fn valid(v: &Value, s: &Value, defs: &Value) -> bool {
-    if let Some(items) = s["anyOf"].as_array() {
-        return items.iter().any(|i| valid(v, i, defs));
-    }
-    if let Some(r) = s["$ref"].as_str() {
-        return valid(v, &defs[r.rsplit('/').next().unwrap()], defs);
-    }
+fn valid(v: &Value, s: &Value) -> bool {
     let ok = match s["type"].as_str() {
         Some("integer") => v.as_i64().is_some(),
         Some("number") => v.as_f64().is_some_and(f64::is_finite),
         Some("string") => v.is_string(),
-        Some("null") => v.is_null(),
         Some("boolean") => v.is_boolean(),
         Some("array") => v.as_array().is_some_and(|a| {
             a.len() >= s["minItems"].as_u64().unwrap_or(0) as usize
-                && a.iter().all(|i| valid(i, &s["items"], defs))
+                && a.iter().all(|i| valid(i, &s["items"]))
         }),
         Some("object") => {
             v.is_object()
@@ -291,7 +295,7 @@ fn valid(v: &Value, s: &Value, defs: &Value) -> bool {
                     .is_none_or(|keys| keys.iter().all(|k| v.get(k.as_str().unwrap()).is_some()))
                 && s["properties"].as_object().is_none_or(|p| {
                     p.iter()
-                        .all(|(k, sub)| v.get(k).is_none_or(|i| valid(i, sub, defs)))
+                        .all(|(k, sub)| v.get(k).is_none_or(|i| valid(i, sub)))
                 })
         }
         _ => false,
@@ -300,14 +304,32 @@ fn valid(v: &Value, s: &Value, defs: &Value) -> bool {
         && s["minimum"]
             .as_f64()
             .is_none_or(|n| v.as_f64().is_some_and(|x| x >= n))
-        && s["exclusiveMinimum"]
-            .as_f64()
-            .is_none_or(|n| v.as_f64().is_some_and(|x| x > n))
         && s["maximum"]
             .as_f64()
             .is_none_or(|n| v.as_f64().is_some_and(|x| x <= n))
 }
 impl Spec {
+    pub fn input_schema(&self) -> Map<String, Value> {
+        // Several tool registries accept the shape but reject numeric and array-length bounds.
+        fn omit_validation_bounds(schema: &mut Value) {
+            let object = schema.as_object_mut().unwrap();
+            object.remove("minimum");
+            object.remove("maximum");
+            object.remove("minItems");
+            if let Some(fields) = object.get_mut("properties").and_then(Value::as_object_mut) {
+                fields.values_mut().for_each(omit_validation_bounds);
+            }
+            if let Some(items) = object.get_mut("items") {
+                omit_validation_bounds(items);
+            }
+        }
+        let mut schema = self.schema.clone();
+        omit_validation_bounds(&mut schema);
+        match schema {
+            Value::Object(input) => input,
+            _ => unreachable!(),
+        }
+    }
     pub fn parse(&self, mut args: Value) -> Result<Args> {
         let obj = args
             .as_object_mut()
@@ -321,9 +343,10 @@ impl Spec {
         }
         for (k, s) in props {
             match obj.get(k) {
-                Some(v) => ensure!(valid(v, s, &self.schema["$defs"]), "invalid argument {k}"),
+                Some(Value::Null) if self.defaults.get(k) == Some(&Value::Null) => {}
+                Some(v) => ensure!(valid(v, s), "invalid argument {k}"),
                 None => {
-                    if let Some(default) = s.get("default") {
+                    if let Some(default) = self.defaults.get(k) {
                         obj.insert(k.clone(), default.clone());
                     } else {
                         bail!("missing required argument {k}")

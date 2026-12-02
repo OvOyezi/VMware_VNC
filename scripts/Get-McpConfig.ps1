@@ -1,7 +1,8 @@
 #requires -Version 7.0
 [CmdletBinding()]
 param(
-    [ValidateSet('CodexToml','StdioJson')][string]$Format='CodexToml',
+    [ValidateSet('McpServersJson','ClaudeCode','Cursor','VSCode','OpenCode','CodexToml','StdioJson')]
+    [string]$Format='CodexToml',
     [string]$Executable
 )
 $ErrorActionPreference='Stop'
@@ -13,9 +14,29 @@ if (-not $Executable) {
 }
 if (-not $Executable -or -not (Test-Path -LiteralPath $Executable -PathType Leaf)) { throw 'Supply -Executable pointing to the extracted or built binary.' }
 $path=(Resolve-Path -LiteralPath $Executable).Path
-$config=[ordered]@{command=$path;args=@('mcp');cwd=(Split-Path $path)}
-if ($Format -eq 'StdioJson') { ConvertTo-Json -InputObject $config; return }
-'[mcp_servers.vmware-vnc]'
-'command = '+(ConvertTo-Json -InputObject $path -Compress)
-'args = ["mcp"]'
-'cwd = '+(ConvertTo-Json -InputObject $config.cwd -Compress)
+$process = [ordered]@{command=$path; args=@('mcp')}
+$directory = Split-Path -LiteralPath $path
+switch ($Format) {
+    'CodexToml' {
+        '[mcp_servers.vmware-vnc]'
+        'command = ' + (ConvertTo-Json -InputObject $path -Compress)
+        'args = ["mcp"]'
+        'cwd = ' + (ConvertTo-Json -InputObject $directory -Compress)
+        return
+    }
+    'StdioJson' {
+        $process.cwd = $directory
+        $config = $process
+    }
+    'VSCode' {
+        $process.type = 'stdio'
+        $config = @{servers=@{vmware_vnc=$process}}
+    }
+    'OpenCode' {
+        $config = @{mcp=@{vmware_vnc=@{type='local'; command=@($path, 'mcp'); timeout=180000}}}
+    }
+    default {
+        $config = @{mcpServers=@{vmware_vnc=$process}}
+    }
+}
+ConvertTo-Json -InputObject $config -Depth 6

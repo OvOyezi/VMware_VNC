@@ -14,7 +14,14 @@ use tokio::io::{AsyncRead, ReadBuf};
 struct Server(Arc<Service>);
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions("Use a distinct session_id for each desktop, then use its connection_id on each action. Capture native pixels before choosing coordinates. Verify the screen after input. A failed action may already have sent input.").with_server_info(Implementation::new("vmware-vnc",env!("CARGO_PKG_VERSION")))
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_instructions(concat!(
+                "Use a distinct session_id for each desktop and its returned connection_id on each action. ",
+                "View the screenshot or its image attachment before choosing coordinates. ",
+                "Use native pixel coordinates and add the crop origin for regional images. ",
+                "Verify the screen after input. A failed action may already have sent input."
+            ))
+            .with_server_info(Implementation::new("vmware-vnc", env!("CARGO_PKG_VERSION")))
     }
     async fn list_tools(
         &self,
@@ -25,13 +32,7 @@ impl ServerHandler for Server {
             .0
             .tools
             .iter()
-            .map(|(k, v)| {
-                Tool::new(
-                    k.clone(),
-                    v.description,
-                    v.schema.as_object().unwrap().clone(),
-                )
-            })
+            .map(|(k, v)| Tool::new(k.clone(), v.description, v.input_schema()))
             .collect();
         Ok(ListToolsResult::with_all_items(items))
     }
@@ -43,6 +44,9 @@ impl ServerHandler for Server {
         if !self.0.tools.contains_key(request.name.as_ref()) {
             return Err(McpError::invalid_params("unknown tool", None));
         }
+        let structured = context
+            .protocol_version()
+            .is_some_and(|v| v >= ProtocolVersion::V_2025_06_18);
         let runtime = self.0.clone();
         let task = tokio::spawn(async move {
             runtime
@@ -62,7 +66,11 @@ impl ServerHandler for Server {
                             McpError::internal_error("invalid response block", None)
                         })?);
                     }
-                    CallToolResult::success(items)
+                    let mut result = CallToolResult::success(items);
+                    if structured {
+                        result.structured_content = Some(reply.data);
+                    }
+                    result
                 }
                 Ok(Err(e)) => CallToolResult::error(vec![ContentBlock::text(format!("{e:#}"))]),
                 Err(_) => CallToolResult::error(vec![ContentBlock::text(

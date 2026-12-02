@@ -9,9 +9,19 @@
 
 ## 接入 AI 助手
 
-在支持 MCP stdio 与图片结果的宿主中，将进程命令设为解压后的 `vmware-vnc.exe`，参数设为 `mcp`。PowerShell 7 可运行 `.\scripts\Get-McpConfig.ps1 -Format StdioJson` 打印启动参数，或用 `-Format CodexToml` 生成 Codex 示例。脚本只将结果输出到终端。
+在工作台中添加本地 MCP 服务，命令选解压后的 `vmware-vnc.exe` 的绝对路径，参数填一个独立的 `mcp`。命令和参数分开填写，路径可以包含空格。服务名可以用 `vmware_vnc`。观察桌面需要当前模型支持图片输入。
 
-使用 `vnc_connect` 连接后先调用 `vnc_screenshot`。每个具名桌面使用独立的 `session_id`，后续操作同时传入当次连接返回的 `connection_id`。CLI 的每次调用各自建立连接。
+| 工作台 | 如何接入 |
+| --- | --- |
+| Antigravity、Claude Code、Cursor | 在支持 `mcpServers` 的配置入口使用 `Get-McpConfig.ps1 -Format McpServersJson` 的输出。 |
+| DeepSeek Harness | 使用官方 `@deepseek-ai/dsh-mcp-client`，将 `serverName` 设为 `vmware_vnc`，`transport` 设为 `stdio`，填写上述 `command` 和 `args`。视觉会话还需要工作台的附件服务和声明支持图片输入的模型。 |
+| VS Code | 使用 `Get-McpConfig.ps1 -Format VSCode` 生成 `servers` 配置。 |
+| OpenCode | 使用 `Get-McpConfig.ps1 -Format OpenCode` 生成 `mcp` 配置。 |
+| Codex | 使用 `Get-McpConfig.ps1 -Format CodexToml` 生成 TOML 配置。 |
+
+配置脚本位于便携包的 `scripts` 目录，需要 PowerShell 7，只向终端输出示例。其他 stdio 客户端可用 `-Format StdioJson` 查看通用进程参数。长时间的画面等待应短于工作台为单次工具调用设置的超时。
+
+使用 `vnc_connect` 连接后先调用 `vnc_screenshot`。有些工作台为工具名加上服务前缀，或在首次调用时才加载工具。截图也可能出现在会话附件中。打开对应图片，以返回的原生尺寸和裁剪原点定位。每个具名桌面使用独立的 `session_id`，后续操作同时传入当次连接返回的 `connection_id`。CLI 的每次调用各自建立连接。
 
 ## 环境变量
 

@@ -38,6 +38,8 @@ const EXT_CLIP: i32 = 0xc0a1e5ceu32 as i32;
 
 struct PendingCapture {
     coverage: Coverage,
+    fence_token: Option<[u8; 8]>,
+    changes: Vec<Rect>,
     reply: oneshot::Sender<(Frame, u64)>,
 }
 
@@ -51,6 +53,7 @@ pub struct Live {
     pub failure: Option<String>,
     pub connected: bool,
     capture: Option<PendingCapture>,
+    fence_seq: u64,
     pub resizes: u64,
 }
 struct ConnectionState {
@@ -70,6 +73,7 @@ impl ConnectionState {
             failure: None,
             connected: true,
             capture: None,
+            fence_seq: 0,
             resizes: 0,
         }));
         let (events, updates) = watch::channel(());
@@ -249,11 +253,25 @@ async fn handshake(
     socket.flush().await?;
     Ok((name, Rect::full(width.into(), height.into()), layout))
 }
+fn request_packet(area: Rect, incremental: bool) -> [u8; 10] {
+    let mut packet = [3, u8::from(incremental), 0, 0, 0, 0, 0, 0, 0, 0];
+    packet[2..4].copy_from_slice(&(area.x as u16).to_be_bytes());
+    packet[4..6].copy_from_slice(&(area.y as u16).to_be_bytes());
+    packet[6..8].copy_from_slice(&(area.width as u16).to_be_bytes());
+    packet[8..10].copy_from_slice(&(area.height as u16).to_be_bytes());
+    packet
+}
 fn request(area: Rect) -> Vec<u8> {
-    let mut packet = vec![3, 0];
-    for n in area.array() {
-        packet.extend((n as u16).to_be_bytes());
-    }
+    request_packet(area, false).to_vec()
+}
+fn incremental_fence_request(area: Rect, token: &[u8; 8]) -> [u8; 27] {
+    let mut packet = [0u8; 27];
+    packet[..10].copy_from_slice(&request_packet(area, true));
+    packet[10] = 248;
+    // Request (bit 31) | BlockBefore (bit 0)
+    packet[14..18].copy_from_slice(&(0x8000_0001u32).to_be_bytes());
+    packet[18] = 8;
+    packet[19..27].copy_from_slice(token);
     packet
 }
 async fn send(writer: &Writer, data: &[u8]) -> Result<()> {
@@ -315,7 +333,7 @@ impl Link {
         let output = Arc::downgrade(&writer);
         let budget = cfg.timeout;
         let reader = tokio::spawn(connection.run(
-            BufReader::new(rx),
+            BufReader::with_capacity(128 * 1024, rx),
             writer,
             surface,
             layout,
@@ -362,7 +380,7 @@ impl Link {
         events.borrow_and_update();
         timeout(duration, async {
             // RFB replies carry no request ID. Drain a timed-out request before issuing another.
-            let (mut reply, area) = loop {
+            let (mut reply, area, fence_token) = loop {
                 {
                     let mut s = self.state.lock();
                     ensure!(s.connected, "RFB connection closed");
@@ -375,8 +393,20 @@ impl Link {
                         if area.area() > 0 {
                             ensure!(s.desktop.contains(area), "capture outside desktop");
                         }
+                        let use_fence = s.fence && s.frame.is_some() && area.area() > 0;
+                        let token = if use_fence {
+                            s.fence_seq = s.fence_seq.wrapping_add(1);
+                            Some(s.fence_seq.to_be_bytes())
+                        } else {
+                            None
+                        };
                         let (sender, receiver) = oneshot::channel();
-                        s.capture = Some(PendingCapture { coverage: Coverage::new(area), reply: sender });
+                        s.capture = Some(PendingCapture {
+                            coverage: Coverage::new(area),
+                            fence_token: token,
+                            changes: Vec::new(),
+                            reply: sender,
+                        });
                         break (
                             receiver,
                             if area.area() == 0 {
@@ -384,12 +414,17 @@ impl Link {
                             } else {
                                 area
                             },
+                            token,
                         );
                     }
                 }
                 events.changed().await.context("RFB stream closed")?;
             };
-            self.send(&request(area)).await?;
+            if let Some(token) = fence_token {
+                self.send(&incremental_fence_request(area, &token)).await?;
+            } else {
+                self.send(&request_packet(area, false)).await?;
+            }
             loop {
                 tokio::select! {
                     biased;
@@ -528,16 +563,19 @@ async fn read_message<R: AsyncRead + Unpin>(
 ) -> Result<Option<ProtocolReply>> {
     match r.read_u8().await? {
         0 => {
-            r.read_u8().await?;
-            let count = r.read_u16().await?;
+            let mut head = [0u8; 3];
+            r.read_exact(&mut head).await?;
+            let count = u16::from_be_bytes([head[1], head[2]]);
             let mut changes = Vec::new();
             let mut resized = false;
             for _ in 0..count {
-                let x = r.read_u16().await? as u32;
-                let y = r.read_u16().await? as u32;
-                let width = r.read_u16().await? as u32;
-                let height = r.read_u16().await? as u32;
-                let encoding = r.read_i32().await?;
+                let mut hdr = [0u8; 12];
+                r.read_exact(&mut hdr).await?;
+                let x = u16::from_be_bytes([hdr[0], hdr[1]]) as u32;
+                let y = u16::from_be_bytes([hdr[2], hdr[3]]) as u32;
+                let width = u16::from_be_bytes([hdr[4], hdr[5]]) as u32;
+                let height = u16::from_be_bytes([hdr[6], hdr[7]]) as u32;
+                let encoding = i32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
                 let rect = Rect::new(x, y, width, height);
                 match encoding {
                     -224 => break,
@@ -560,6 +598,8 @@ async fn read_message<R: AsyncRead + Unpin>(
                         s.frame = None;
                         if let Some(capture) = &mut s.capture {
                             capture.coverage = Coverage::new(surface.bounds());
+                            capture.fence_token = None;
+                            capture.changes.clear();
                         }
                     }
                     LED_VM | -261 => {
@@ -578,12 +618,15 @@ async fn read_message<R: AsyncRead + Unpin>(
                             "RFB rectangle outside the current desktop"
                         );
                         if encoding == 1 {
-                            let sx = r.read_u16().await? as u32;
-                            let sy = r.read_u16().await? as u32;
+                            let mut src = [0u8; 4];
+                            r.read_exact(&mut src).await?;
+                            let sx = u16::from_be_bytes([src[0], src[1]]) as u32;
+                            let sy = u16::from_be_bytes([src[2], src[3]]) as u32;
                             surface.copy(rect, sx, sy)?;
                         } else {
-                            let (pixels, name) = decoder.decode(r, rect, encoding).await?;
-                            surface.put(rect, pixels, name)?;
+                            decoder
+                                .decode_to_surface(r, rect, encoding, surface)
+                                .await?;
                         }
                         changes.push(rect);
                     }
@@ -596,16 +639,24 @@ async fn read_message<R: AsyncRead + Unpin>(
             };
             let follow_up = {
                 let mut s = state.lock();
+                let desktop = s.desktop;
                 if let Some(capture) = &mut s.capture {
                     for change in &changes {
                         capture.coverage.mark(*change);
+                        if capture.fence_token.is_some() {
+                            if capture.changes.len() < 256 {
+                                capture.changes.push(*change);
+                            } else {
+                                capture.changes.clear();
+                                capture.changes.push(desktop);
+                            }
+                        }
                     }
                 }
                 if let Some(frame) = frame {
-                    if s.capture
-                        .as_ref()
-                        .is_some_and(|pending| pending.coverage.complete())
-                    {
+                    if s.capture.as_ref().is_some_and(|pending| {
+                        pending.fence_token.is_none() && pending.coverage.complete()
+                    }) {
                         let pending = s.capture.take().unwrap();
                         let _ = pending.reply.send((frame.clone(), s.resizes));
                     }
@@ -622,15 +673,16 @@ async fn read_message<R: AsyncRead + Unpin>(
             }
         }
         1 => {
-            r.read_u8().await?;
-            r.read_u16().await?;
-            let n = r.read_u16().await?;
+            let mut head = [0u8; 5];
+            r.read_exact(&mut head).await?;
+            let n = u16::from_be_bytes([head[3], head[4]]);
             bytes(r, n as usize * 6).await?;
         }
         2 => {}
         3 => {
-            bytes(r, 3).await?;
-            let len = r.read_i32().await?;
+            let mut head = [0u8; 7];
+            r.read_exact(&mut head).await?;
+            let len = i32::from_be_bytes([head[3], head[4], head[5], head[6]]);
             let n = len.unsigned_abs() as usize;
             ensure!(n <= LIMIT + 65536, "clipboard message exceeds limit");
             let data = bytes(r, n).await?;
@@ -645,13 +697,16 @@ async fn read_message<R: AsyncRead + Unpin>(
         }
         150 => state.lock().continuous = true,
         248 => {
-            bytes(r, 3).await?;
-            let flags = r.read_u32().await?;
-            let len = r.read_u8().await?;
+            let mut head = [0u8; 8];
+            r.read_exact(&mut head).await?;
+            let flags = u32::from_be_bytes([head[3], head[4], head[5], head[6]]);
+            let len = head[7];
             ensure!(len <= 64, "invalid fence payload");
             let payload = bytes(r, len.into()).await?;
-            state.lock().fence = true;
+            let mut s = state.lock();
+            s.fence = true;
             if flags & 0x8000_0000 != 0 {
+                drop(s);
                 let mut packet = vec![248, 0, 0, 0];
                 packet.extend((flags & 3).to_be_bytes());
                 packet.push(len);
@@ -661,6 +716,14 @@ async fn read_message<R: AsyncRead + Unpin>(
                     offer: None,
                     block_after: flags & 2 != 0,
                 }));
+            } else if let Ok(token) = <[u8; 8]>::try_from(payload.as_slice())
+                && s.capture.as_ref().and_then(|pending| pending.fence_token) == Some(token)
+            {
+                let pending = s.capture.take().unwrap();
+                if let Some(frame) = surface.snapshot(pending.changes, scope) {
+                    let _ = pending.reply.send((frame.clone(), s.resizes));
+                    s.frame = Some(frame);
+                }
             }
         }
         msg => bail!("unrecognized RFB server message {msg}"),

@@ -502,6 +502,57 @@ impl Service {
         d.reference = Some((key.clone(), Shot::external(path, b, r)?));
         Ok(key)
     }
+    pub(crate) async fn remember_initial(
+        &self,
+        name: &str,
+        region: Option<crate::frame::Rect>,
+    ) -> Result<Option<String>> {
+        let permit = self.reserve(name, false)?;
+        let mut guard = permit.slot.desktop.lock().await;
+        let d = guard.as_mut().context("desktop is disconnected")?;
+        let Some(shot) = d.initial_shot(region)? else {
+            return Ok(None);
+        };
+        let key = session::id();
+        d.reference = Some((key.clone(), shot));
+        Ok(Some(key))
+    }
+    pub(crate) async fn call_initial_read(&self, tool: &str, raw: Value) -> Result<Option<Reply>> {
+        let spec = self.tools.get(tool).context("unknown tool")?;
+        let a = spec.parse(raw)?;
+        let name = a.string("session_id")?;
+        let permit = self.reserve(name, false)?;
+        let mut guard = permit.slot.desktop.lock().await;
+        let d = guard.as_mut().context("desktop is disconnected")?;
+        let op = tool.strip_prefix("vnc_").unwrap();
+        let reply = match op {
+            "screenshot" => {
+                let Some(shot) = d.initial_shot(a.region("region")?)? else {
+                    return Ok(None);
+                };
+                let args = a.clone();
+                let shot_for_encode = shot.clone();
+                let mut out =
+                    tokio::task::spawn_blocking(move || shot_for_encode.screenshot(&args))
+                        .await??;
+                if a["remember"] == true {
+                    let key = session::id();
+                    out.data["reference_id"] = key.clone().into();
+                    d.reference = Some((key, shot));
+                }
+                out
+            }
+            "inspect" => match d.inspect_initial(&a).await? {
+                Some(out) => out,
+                None => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let mut reply = reply;
+        reply.data["session_id"] = name.into();
+        reply.data["connection_id"] = d.id.clone().into();
+        Ok(Some(reply))
+    }
     async fn visual_wait(
         &self,
         slot: &Arc<Slot>,
@@ -584,7 +635,11 @@ impl Service {
             total_bytes += sampled.received_bytes;
             capture_seconds += sampled.duration.as_secs_f64();
             if let Some(origin) = &anchor {
-                difference = sampled.difference(origin, threshold)?;
+                let s_clone = sampled.clone();
+                let o_clone = origin.clone();
+                difference =
+                    tokio::task::spawn_blocking(move || s_clone.difference(&o_clone, threshold))
+                        .await??;
                 comparisons += 1;
                 let within = difference["changed_ratio"].as_f64().unwrap() <= ratio;
                 matched = match kind {
@@ -617,8 +672,10 @@ impl Service {
                 && state.lock().connected,
             "desktop changed during visual wait"
         );
-        let mut out = last.screenshot(a)?;
-        let extras = json!({"condition":kind,"matched":matched,"timed_out":!matched,"samples":samples,"comparisons":comparisons,"elapsed_seconds":start.elapsed().as_secs_f64(),"timeout_seconds":duration.as_secs_f64(),"stable_for_seconds":stable.as_secs_f64(),"observed_stable_seconds":stable_elapsed.as_secs_f64(),"pixel_threshold":threshold,"max_changed_ratio":ratio,"difference":difference,"application_verified":false,"reference_id":key,"sampled_transport_bytes":total_bytes,"sampled_capture_seconds":capture_seconds,"last_sample_age_seconds":last.frame.received.elapsed().as_secs_f64(),"session_id":name,"connection_id":connection});
+        let last_received = last.frame.received;
+        let args = a.clone();
+        let mut out = tokio::task::spawn_blocking(move || last.screenshot(&args)).await??;
+        let extras = json!({"condition":kind,"matched":matched,"timed_out":!matched,"samples":samples,"comparisons":comparisons,"elapsed_seconds":start.elapsed().as_secs_f64(),"timeout_seconds":duration.as_secs_f64(),"stable_for_seconds":stable.as_secs_f64(),"observed_stable_seconds":stable_elapsed.as_secs_f64(),"pixel_threshold":threshold,"max_changed_ratio":ratio,"difference":difference,"application_verified":false,"reference_id":key,"sampled_transport_bytes":total_bytes,"sampled_capture_seconds":capture_seconds,"last_sample_age_seconds":last_received.elapsed().as_secs_f64(),"session_id":name,"connection_id":connection});
         out.data
             .as_object_mut()
             .unwrap()

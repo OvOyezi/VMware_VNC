@@ -1,5 +1,21 @@
 use anyhow::{Result, ensure};
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum RawFast {
+    Bgrx, // [p[2], p[1], p[0]]
+    Rgbx, // [p[0], p[1], p[2]]
+    Xbgr, // [p[3], p[2], p[1]]
+    Xrgb, // [p[1], p[2], p[3]]
+    Generic,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum CompactFast {
+    Bgr, // [p[2], p[1], p[0]]
+    Rgb, // [p[0], p[1], p[2]]
+    Generic,
+}
+
 #[derive(Copy, Clone)]
 pub struct Layout {
     pub stride: usize,
@@ -8,7 +24,10 @@ pub struct Layout {
     big: bool,
     empty_byte: Option<usize>,
     pub rgb_tight: bool,
+    raw_fast: RawFast,
+    compact_fast: CompactFast,
 }
+
 impl Layout {
     pub fn parse(wire: &[u8]) -> Result<Self> {
         ensure!(
@@ -47,6 +66,30 @@ impl Layout {
         } else {
             None
         };
+        let raw_fast = if stride == 4 && maximum == [255; 3] {
+            match (big, shift) {
+                (false, [16, 8, 0]) | (true, [8, 16, 24]) => RawFast::Bgrx,
+                (false, [0, 8, 16]) | (true, [24, 16, 8]) => RawFast::Rgbx,
+                (false, [24, 16, 8]) | (true, [0, 8, 16]) => RawFast::Xbgr,
+                (false, [8, 16, 24]) | (true, [16, 8, 0]) => RawFast::Xrgb,
+                _ => RawFast::Generic,
+            }
+        } else {
+            RawFast::Generic
+        };
+        let compact_fast = if empty_byte.is_some() && maximum == [255; 3] {
+            match (big, shift) {
+                (false, [16, 8, 0] | [24, 16, 8]) | (true, [0, 8, 16] | [8, 16, 24]) => {
+                    CompactFast::Bgr
+                }
+                (true, [16, 8, 0] | [24, 16, 8]) | (false, [0, 8, 16] | [8, 16, 24]) => {
+                    CompactFast::Rgb
+                }
+                _ => CompactFast::Generic,
+            }
+        } else {
+            CompactFast::Generic
+        };
         Ok(Self {
             stride,
             maximum,
@@ -54,14 +97,19 @@ impl Layout {
             big,
             empty_byte,
             rgb_tight: stride == 4 && wire[1] == 24 && maximum == [255; 3],
+            raw_fast,
+            compact_fast,
         })
     }
+    #[inline]
     pub fn cpixel(self) -> usize {
         self.stride - usize::from(self.empty_byte.is_some())
     }
+    #[inline]
     pub fn tight_size(self) -> usize {
         if self.rgb_tight { 3 } else { self.stride }
     }
+    #[inline]
     fn channels(self, data: &[u8]) -> [u32; 3] {
         let mut word = 0u32;
         for (i, &b) in data.iter().enumerate() {
@@ -70,71 +118,127 @@ impl Layout {
         }
         std::array::from_fn(|c| (word >> self.shift[c]) & self.maximum[c])
     }
+    #[inline]
     pub fn rgb(self, raw: [u32; 3]) -> [u8; 3] {
         if self.maximum == [255; 3] {
             return raw.map(|n| n as u8);
         }
         std::array::from_fn(|c| ((raw[c] * 255 + self.maximum[c] / 2) / self.maximum[c]) as u8)
     }
+    #[inline]
     pub fn pixel(self, data: &[u8]) -> [u8; 3] {
-        self.rgb(self.channels(data))
+        match self.raw_fast {
+            RawFast::Bgrx => [data[2], data[1], data[0]],
+            RawFast::Rgbx => [data[0], data[1], data[2]],
+            RawFast::Xbgr => [data[3], data[2], data[1]],
+            RawFast::Xrgb => [data[1], data[2], data[3]],
+            RawFast::Generic => self.rgb(self.channels(data)),
+        }
+    }
+    #[inline]
+    pub fn raw_into(self, data: &[u8], out: &mut [[u8; 3]]) {
+        match self.raw_fast {
+            RawFast::Bgrx => {
+                for (src, dst) in data.as_chunks::<4>().0.iter().zip(out.iter_mut()) {
+                    *dst = [src[2], src[1], src[0]];
+                }
+            }
+            RawFast::Rgbx => {
+                for (src, dst) in data.as_chunks::<4>().0.iter().zip(out.iter_mut()) {
+                    *dst = [src[0], src[1], src[2]];
+                }
+            }
+            RawFast::Xbgr => {
+                for (src, dst) in data.as_chunks::<4>().0.iter().zip(out.iter_mut()) {
+                    *dst = [src[3], src[2], src[1]];
+                }
+            }
+            RawFast::Xrgb => {
+                for (src, dst) in data.as_chunks::<4>().0.iter().zip(out.iter_mut()) {
+                    *dst = [src[1], src[2], src[3]];
+                }
+            }
+            RawFast::Generic => {
+                for (src, dst) in data.chunks_exact(self.stride).zip(out.iter_mut()) {
+                    *dst = self.pixel(src);
+                }
+            }
+        }
     }
     pub fn raw_pixels(self, data: &[u8]) -> Vec<[u8; 3]> {
-        if self.stride == 4 && self.maximum == [255; 3] {
-            let pixels = data.as_chunks::<4>().0;
-            match (self.big, self.shift) {
-                (false, [16, 8, 0]) | (true, [8, 16, 24]) => {
-                    return pixels.iter().map(|p| [p[2], p[1], p[0]]).collect();
+        let count = data.len() / self.stride;
+        let mut out = vec![[0u8; 3]; count];
+        self.raw_into(data, &mut out);
+        out
+    }
+    #[inline]
+    pub fn compact_into(self, data: &[u8], out: &mut [[u8; 3]]) {
+        if self.empty_byte.is_none() {
+            self.raw_into(data, out);
+            return;
+        }
+        match self.compact_fast {
+            CompactFast::Bgr => {
+                for (src, dst) in data.as_chunks::<3>().0.iter().zip(out.iter_mut()) {
+                    *dst = [src[2], src[1], src[0]];
                 }
-                (false, [0, 8, 16]) | (true, [24, 16, 8]) => {
-                    return pixels.iter().map(|p| [p[0], p[1], p[2]]).collect();
+            }
+            CompactFast::Rgb => {
+                out.copy_from_slice(data.as_chunks::<3>().0);
+            }
+            CompactFast::Generic => {
+                for (src, dst) in data.chunks_exact(self.cpixel()).zip(out.iter_mut()) {
+                    *dst = self.compact(src);
                 }
-                _ => {}
             }
         }
-        data.chunks_exact(self.stride)
-            .map(|p| self.pixel(p))
-            .collect()
     }
     pub fn compact_pixels(self, data: &[u8]) -> Vec<[u8; 3]> {
-        if self.empty_byte.is_none() {
-            return self.raw_pixels(data);
-        }
-        if self.maximum == [255; 3] {
-            let pixels = data.as_chunks::<3>().0;
-            match (self.big, self.shift) {
-                (false, [16, 8, 0] | [24, 16, 8]) | (true, [0, 8, 16] | [8, 16, 24]) => {
-                    return pixels.iter().map(|p| [p[2], p[1], p[0]]).collect();
+        let count = data.len() / self.cpixel();
+        let mut out = vec![[0u8; 3]; count];
+        self.compact_into(data, &mut out);
+        out
+    }
+    #[inline]
+    pub fn compact(self, data: &[u8]) -> [u8; 3] {
+        match self.compact_fast {
+            CompactFast::Bgr => [data[2], data[1], data[0]],
+            CompactFast::Rgb => [data[0], data[1], data[2]],
+            CompactFast::Generic => {
+                if let Some(skip) = self.empty_byte {
+                    let mut full = [0; 4];
+                    full[..skip].copy_from_slice(&data[..skip]);
+                    full[skip + 1..].copy_from_slice(&data[skip..]);
+                    self.pixel(&full)
+                } else {
+                    self.pixel(data)
                 }
-                (true, [16, 8, 0] | [24, 16, 8]) | (false, [0, 8, 16] | [8, 16, 24]) => {
-                    return pixels.to_vec();
-                }
-                _ => {}
             }
         }
-        data.chunks_exact(self.cpixel())
-            .map(|p| self.compact(p))
-            .collect()
     }
-    pub fn compact(self, data: &[u8]) -> [u8; 3] {
-        if let Some(skip) = self.empty_byte {
-            let mut full = [0; 4];
-            full[..skip].copy_from_slice(&data[..skip]);
-            full[skip + 1..].copy_from_slice(&data[skip..]);
-            self.pixel(&full)
-        } else {
-            self.pixel(data)
-        }
-    }
+    #[inline]
     pub fn tight_channels(self, data: &[u8]) -> [u32; 3] {
         if self.rgb_tight {
-            std::array::from_fn(|i| u32::from(data[i]))
+            [u32::from(data[0]), u32::from(data[1]), u32::from(data[2])]
         } else {
             self.channels(data)
         }
     }
+    #[inline]
     pub fn tight(self, data: &[u8]) -> [u8; 3] {
-        self.rgb(self.tight_channels(data))
+        if self.rgb_tight {
+            [data[0], data[1], data[2]]
+        } else {
+            self.rgb(self.channels(data))
+        }
+    }
+    #[inline]
+    pub fn tight_into(self, data: &[u8], out: &mut [[u8; 3]]) {
+        if self.rgb_tight {
+            out.copy_from_slice(data.as_chunks::<3>().0);
+        } else {
+            self.raw_into(data, out);
+        }
     }
 }
 impl Default for Layout {

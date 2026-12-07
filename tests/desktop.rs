@@ -742,3 +742,34 @@ async fn the_idle_reaper_skips_active_waits_and_reclaims_finished_sessions() {
     .unwrap();
     assert!(p.events.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn cli_screenshot_reuses_initial_handshake_frame_without_a_second_capture() {
+    let peer = Peer::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let out_file = dir.path().join("single.png");
+    let port = peer.port.to_string();
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_vmware-vnc"))
+        .args([
+            "screenshot",
+            "--output",
+            out_file.to_str().unwrap(),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port,
+        ])
+        .env("VNC_PROFILES_FILE", "")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(peer.requests.load(Ordering::SeqCst), 1);
+    let img = image::open(&out_file).unwrap().into_rgb8();
+    assert_eq!(img.dimensions(), (5, 4));
+    assert_eq!(img.get_pixel(4, 3).0, [4, 3, 97]);
+}

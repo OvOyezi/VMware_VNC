@@ -399,16 +399,33 @@ async fn command(engine: &Service, op: &str, m: &ArgMatches) -> Result<(Value, u
             .await?;
         a["reference_id"] = key.into();
     } else if op == "wait-for" && a["condition"] == "changed" {
-        let r = call(
-            engine,
-            "screenshot",
-            json!({"remember":true,"region":a["region"]}),
-        )
-        .await?;
-        a["reference_id"] = r.data["reference_id"].clone();
+        if let Some(key) = engine
+            .remember_initial("default", a.region("region")?)
+            .await?
+        {
+            a["reference_id"] = key.into();
+        } else {
+            let r = call(
+                engine,
+                "screenshot",
+                json!({"remember":true,"region":a["region"]}),
+            )
+            .await?;
+            a["reference_id"] = r.data["reference_id"].clone();
+        }
     }
     let key = op.replace('-', "_");
-    let mut reply = call(engine, &key, a).await?;
+    let mut reply = if matches!(op, "screenshot" | "inspect") {
+        match engine
+            .call_initial_read(&format!("vnc_{key}"), a.clone())
+            .await?
+        {
+            Some(reply) => reply,
+            None => call(engine, &key, a).await?,
+        }
+    } else {
+        call(engine, &key, a).await?
+    };
     if let Some(obj) = reply.data.as_object_mut() {
         obj.remove("session_id");
         if op != "wait-for" && op != "screenshot" {

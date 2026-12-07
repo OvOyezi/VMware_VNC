@@ -57,26 +57,25 @@ impl ServerHandler for Server {
                 )
                 .await
         });
-        let result =
-            match task.await {
-                Ok(Ok(reply)) => {
-                    let mut items = vec![];
-                    for block in reply.content() {
-                        items.push(serde_json::from_value(block).map_err(|_| {
-                            McpError::internal_error("invalid response block", None)
-                        })?);
-                    }
-                    let mut result = CallToolResult::success(items);
-                    if structured {
-                        result.structured_content = Some(reply.data);
-                    }
-                    result
+        let result = match task.await {
+            Ok(Ok(reply)) => {
+                let (items, data) = tokio::task::spawn_blocking(move || {
+                    let items = reply.content_blocks();
+                    (items, reply.data)
+                })
+                .await
+                .map_err(|_| McpError::internal_error("response encoding failed", None))?;
+                let mut result = CallToolResult::success(items);
+                if structured {
+                    result.structured_content = Some(data);
                 }
-                Ok(Err(e)) => CallToolResult::error(vec![ContentBlock::text(format!("{e:#}"))]),
-                Err(_) => CallToolResult::error(vec![ContentBlock::text(
-                    "operation stopped unexpectedly",
-                )]),
-            };
+                result
+            }
+            Ok(Err(e)) => CallToolResult::error(vec![ContentBlock::text(format!("{e:#}"))]),
+            Err(_) => {
+                CallToolResult::error(vec![ContentBlock::text("operation stopped unexpectedly")])
+            }
+        };
         Ok(result.into())
     }
 }

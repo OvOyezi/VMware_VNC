@@ -43,13 +43,33 @@ impl Desktop {
         auth: VncAuth,
         profile: Option<(String, Profile)>,
     ) -> Result<Self> {
+        let started = Instant::now();
         let link = Link::open(&endpoint, &auth, config).await?;
-        let (observed, observed_resize) = {
+        let received_bytes = link.bytes.load(Ordering::Relaxed);
+        let (initial_frame, observed, observed_resize) = {
             let live = link.state.lock();
-            (live.frame.as_ref().map(|s| s.bounds()), live.resizes)
+            let frame = live.frame.clone();
+            let bounds = frame.as_ref().map(|s| s.bounds());
+            (frame, bounds, live.resizes)
+        };
+        let conn_id = id();
+        let (latest, sequence) = if let (Some(frame), Some(bounds)) = (initial_frame, observed) {
+            (
+                Some(Shot {
+                    frame,
+                    bounds,
+                    id: format!("{conn_id}:1"),
+                    received_bytes,
+                    duration: started.elapsed(),
+                    source: "framebuffer-update",
+                }),
+                1,
+            )
+        } else {
+            (None, 0)
         };
         Ok(Self {
-            id: id(),
+            id: conn_id,
             endpoint,
             snapshot_auth: if config.mode == "refresh" {
                 VncAuth::Empty
@@ -68,9 +88,9 @@ impl Desktop {
             } else {
                 config.mode.clone()
             },
-            latest: None,
+            latest,
             reference: None,
-            sequence: 0,
+            sequence,
         })
     }
     fn observed_screen(&self, live: &crate::rfb::Live) -> Option<Rect> {
@@ -218,6 +238,46 @@ impl Desktop {
         self.latest = Some(shot.clone());
         Ok(shot)
     }
+    pub fn initial_shot(&self, region: Option<Rect>) -> Result<Option<Shot>> {
+        if self.screen().is_err() {
+            return Ok(None);
+        }
+        let Some(shot) = &self.latest else {
+            return Ok(None);
+        };
+        if let Some(r) = region {
+            Ok(Some(shot.view(r)?))
+        } else {
+            Ok(Some(shot.clone()))
+        }
+    }
+    pub async fn inspect_initial(&mut self, a: &Value) -> Result<Option<Reply>> {
+        if a["keyboard_fields"].is_array() || a.optional("frame_id").is_some() {
+            return Ok(None);
+        }
+        let region = a.region("region")?;
+        let Some(shot) = self.initial_shot(region)? else {
+            return Ok(None);
+        };
+        let reference = a
+            .optional("reference_id")
+            .map(|key| self.reference(key).cloned())
+            .transpose()?;
+        let ref_frame = reference.as_ref().map(|s| s.id.clone());
+        let target_shot = shot.clone();
+        let args = a.clone();
+        let mut out =
+            tokio::task::spawn_blocking(move || target_shot.inspect(&args, reference.as_ref()))
+                .await??;
+        out.data["frame_id"] = json!(Some(&shot.id));
+        out.data["capture_source"] = json!(Some(shot.source));
+        out.data["frame_received_monotonic"] = json!(Some(monotonic(shot.frame.received)));
+        out.data["frame_age_seconds"] = json!(Some(shot.frame.received.elapsed().as_secs_f64()));
+        out.data["reference_frame_id"] = json!(ref_frame);
+        out.data["cached_frame"] = false.into();
+        out.data["image_order"] = json!(out.images.iter().map(|i| &i.0).collect::<Vec<_>>());
+        Ok(Some(out))
+    }
     pub fn reference(&self, key: &str) -> Result<&Shot> {
         self.screen()
             .context("visual reference belongs to an unavailable or resized desktop")?;
@@ -256,8 +316,13 @@ impl Desktop {
                     shot = Some(self.capture(region, cfg).await?);
                 }
                 if let Some(s) = &shot {
-                    s.add_current(&mut out)?;
-                    out.data["keyboard"]["visual_evidence"] = json!({"available":true,"frame_id":s.id,"instruction":"Inspect the visible indicators for unresolved fields."});
+                    let s = s.clone();
+                    out = tokio::task::spawn_blocking(move || -> Result<Reply> {
+                        s.add_current(&mut out)?;
+                        out.data["keyboard"]["visual_evidence"] = json!({"available":true,"frame_id":s.id,"instruction":"Inspect the visible indicators for unresolved fields."});
+                        Ok(out)
+                    })
+                    .await??;
                 }
             }
             out
@@ -270,7 +335,10 @@ impl Desktop {
                 shot = Some(self.capture(region, cfg).await?);
             }
             ref_frame = reference.as_ref().map(|s| s.id.clone());
-            shot.as_ref().unwrap().inspect(a, reference.as_ref())?
+            let target_shot = shot.as_ref().unwrap().clone();
+            let args = a.clone();
+            tokio::task::spawn_blocking(move || target_shot.inspect(&args, reference.as_ref()))
+                .await??
         };
         out.data["frame_id"] = json!(shot.as_ref().map(|s| &s.id));
         out.data["capture_source"] = json!(shot.as_ref().map(|s| s.source));
@@ -423,7 +491,11 @@ impl Desktop {
         match op {
             "screenshot" => {
                 let shot = self.capture(a.region("region")?, cfg).await?;
-                let mut out = shot.screenshot(a)?;
+                let args = a.clone();
+                let shot_for_encode = shot.clone();
+                let mut out =
+                    tokio::task::spawn_blocking(move || shot_for_encode.screenshot(&args))
+                        .await??;
                 if a["remember"] == true {
                     let key = id();
                     out.data["reference_id"] = key.clone().into();

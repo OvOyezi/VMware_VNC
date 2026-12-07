@@ -277,3 +277,152 @@ fn comparison_and_external_roi_keep_exact_desktop_coordinates() {
     assert_eq!(same["changed_pixels"], 0);
     assert_eq!(same["max_channel_difference"], 0);
 }
+
+#[test]
+fn coverage_bitset_matches_reference_across_word_boundaries_and_overlapping_copies() {
+    use crate::frame::Coverage;
+    let w = 200u32;
+    let h = 4u32;
+    let mut surface = Surface::new(w, h).unwrap();
+    let mut reference = vec![false; (w * h) as usize];
+    for &(x, width) in &[(0u32, 13u32), (60, 11), (127, 2), (140, 30)] {
+        let r = Rect::new(x, 0, width, h);
+        surface
+            .put(r, vec![[x as u8, width as u8, 9]; r.area()], "raw")
+            .unwrap();
+        for y in 0..h {
+            for dx in 0..width {
+                reference[(y * w + x + dx) as usize] = true;
+            }
+        }
+    }
+    for (src_x, dst_x, cw) in [
+        (0u32, 1u32, 130u32),
+        (5, 0, 129),
+        (60, 64, 70),
+        (64, 61, 70),
+        (120, 121, 79),
+    ] {
+        let dst = Rect::new(dst_x, 0, cw, h);
+        surface.copy(dst, src_x, 0).unwrap();
+        for y in 0..h {
+            let s = (y * w + src_x) as usize;
+            let d = (y * w + dst_x) as usize;
+            reference.copy_within(s..s + cw as usize, d);
+        }
+        for check_x in (0..w).step_by(17) {
+            let cw = 17.min(w - check_x);
+            let region = Rect::new(check_x, 0, cw, h);
+            let expected = (0..h).all(|y| {
+                let start = (y * w + check_x) as usize;
+                reference[start..start + cw as usize].iter().all(|&b| b)
+            });
+            assert_eq!(
+                surface.publish_region(Some(region)).is_some(),
+                expected,
+                "mismatch for region {region:?} after copy ({src_x} -> {dst_x}, {cw})"
+            );
+            // Re-dirty a single known pixel if published cleared dirty
+            surface.copy(Rect::new(0, 0, 1, 1), 0, 0).unwrap();
+        }
+    }
+    let mut cov = Coverage::new(Rect::full(1920, 1080));
+    for ty in (0..1080).step_by(64) {
+        for tx in (0..1920).step_by(64) {
+            cov.mark(Rect::new(tx, ty, 64.min(1920 - tx), 64.min(1080 - ty)));
+        }
+    }
+    assert!(cov.complete());
+}
+
+#[test]
+fn content_blocks_and_integer_zoom_preserve_exact_semantics() {
+    use crate::frame::Frame;
+    use crate::picture::{Reply, Shot};
+    use image::{Rgb, RgbImage, imageops};
+    use serde_json::json;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let reply = Reply {
+        data: json!({"ok": true}),
+        images: vec![
+            (String::new(), json!({"format": "png"}), vec![1, 2, 3, 4]),
+            ("detail".into(), json!({"format": "jpeg"}), vec![5, 6, 7]),
+        ],
+    };
+    let via_value: Vec<rmcp::model::ContentBlock> = reply
+        .content()
+        .into_iter()
+        .map(|v| serde_json::from_value(v).unwrap())
+        .collect();
+    assert_eq!(reply.content_blocks(), via_value);
+
+    let img = RgbImage::from_fn(9, 7, |x, y| {
+        Rgb([(x * 23) as u8, (y * 31) as u8, (x + y) as u8])
+    });
+    let expected_zoom = imageops::resize(&img, 9 * 3, 7 * 3, imageops::FilterType::Nearest);
+    let shot = Shot {
+        frame: Frame {
+            image: Arc::new(img),
+            received: Instant::now(),
+            updated: vec![Rect::full(9, 7)],
+            encoding: "raw",
+        },
+        bounds: Rect::full(9, 7),
+        id: "z:1".into(),
+        received_bytes: 0,
+        duration: Duration::ZERO,
+        source: "framebuffer-update",
+    };
+    let mut out = Reply::json(json!({"image_metadata": {}}));
+    shot.add_image(
+        &mut out,
+        "z",
+        shot.frame.image.as_ref(),
+        Rect::full(9, 7),
+        3,
+        "original",
+    )
+    .unwrap();
+    let decoded = image::load_from_memory(&out.images[0].2)
+        .unwrap()
+        .into_rgb8();
+    assert_eq!(decoded, expected_zoom);
+}
+
+#[tokio::test]
+async fn decode_to_surface_handles_unique_and_shared_buffers_across_encodings() {
+    let r = Rect::full(2, 1);
+    let pixels = [[17u8, 91, 203], [120, 22, 57]];
+    let raw = [203u8, 91, 17, 0, 57, 22, 120, 0];
+    let sub = [2 | 8 | 16, 203, 91, 17, 0, 1, 57, 22, 120, 0, 0x10, 0];
+    let pal = packed(&[2, 203, 91, 17, 57, 22, 120, 0x40]);
+    let mut zrle = (pal.len() as u32).to_be_bytes().to_vec();
+    zrle.extend(pal);
+    let tight_pal = [0x40, 1, 1, 17, 91, 203, 120, 22, 57, 0x40];
+
+    let mut decoder = Decoder::default();
+    let mut surface = Surface::new(2, 1).unwrap();
+    // First write on unique surface (direct write path)
+    decoder
+        .decode_to_surface(&mut raw.as_slice(), r, 0, &mut surface)
+        .await
+        .unwrap();
+    let first = surface.publish().unwrap();
+    assert_eq!(first.image.as_raw(), pixels.as_flattened());
+    // Subsequent identical writes while `first` holds an Arc (COW shortcut path)
+    for (enc, wire) in [
+        (5, sub.as_slice()),
+        (16, zrle.as_slice()),
+        (7, tight_pal.as_slice()),
+    ] {
+        let mut cursor = wire;
+        decoder
+            .decode_to_surface(&mut cursor, r, enc, &mut surface)
+            .await
+            .unwrap();
+        let next = surface.publish().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&next.image, &first.image));
+    }
+}

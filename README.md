@@ -6,11 +6,11 @@
 </h1>
 
 <p align="center">
-  <a href="https://github.com/OvOyezi/VMware_VNC/releases/download/v1.0.2/vmware-vnc-1.0.2-windows-x86_64.zip"><img src="docs/media/windows-download.png" alt="下载 Windows x64 便携版" width="245" height="46"></a>
+  <a href="https://github.com/OvOyezi/VMware_VNC/releases/download/v1.0.3/vmware-vnc-1.0.3-windows-x86_64.zip"><img src="docs/media/windows-download.png" alt="下载 Windows x64 便携版" width="245" height="46"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/OvOyezi/VMware_VNC/releases/tag/v1.0.2">v1.0.2 发行说明</a> ·
+  <a href="https://github.com/OvOyezi/VMware_VNC/releases/tag/v1.0.3">v1.0.3 发行说明</a> ·
   <a href="references/setup.md">接入指南</a> ·
   <a href="docs/COMPATIBILITY.md">支持范围</a>
 </p>

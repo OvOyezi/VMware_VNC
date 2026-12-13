@@ -18,7 +18,7 @@ pub fn id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 pub fn offline(config: &Config) -> Value {
-    json!({"connected":false,"connection_id":null,"screenshot_mode":config.mode,"host":null,"port":null,"transport":null,"name":null,"width":null,"height":null,"display_state":"disconnected","guest_profile":null,"keyboard_state":{"ime_mode":null,"leds":null},"capabilities":{"literal_text_transport":null,"utf8_clipboard":false,"guest_text":false,"preferred_encoding":config.encoding,"wire_encoding":null,"engine":"rust-rfb","refresh_strategy":if config.mode=="auto"{"probe"}else{&config.mode},"fence":false,"continuous_updates":false}})
+    json!({"connected":false,"connection_id":null,"screenshot_mode":config.mode,"host":null,"port":null,"transport":null,"name":null,"width":null,"height":null,"display_state":"disconnected","guest_profile":null,"keyboard_state":{"ime_mode":null,"leds":null},"capabilities":{"literal_text_transport":null,"utf8_clipboard":false,"guest_text":false,"guest_unicode":false,"guest_ime":false,"preferred_encoding":config.encoding,"wire_encoding":null,"engine":"rust-rfb","refresh_strategy":if config.mode=="auto"{"probe"}else{&config.mode},"fence":false,"continuous_updates":false}})
 }
 pub struct Desktop {
     pub id: String,
@@ -28,6 +28,7 @@ pub struct Desktop {
     pub link: Link,
     input: Input,
     guest: guest::Preparation,
+    last_ime_mode: Option<String>,
     observed: Option<Rect>,
     observed_resize: u64,
     ready: bool,
@@ -80,6 +81,7 @@ impl Desktop {
             link,
             input: Input::default(),
             guest: guest::Preparation::default(),
+            last_ime_mode: None,
             observed,
             observed_resize,
             ready: observed.is_some(),
@@ -115,6 +117,10 @@ impl Desktop {
         }
         let utf8 = live.clipboard.enabled;
         let guest = self.profile.is_some();
+        let windows_guest = self
+            .profile
+            .as_ref()
+            .is_some_and(|(_, p)| p.guest_os == "windows");
         let observed = self.observed_screen(&live);
         let dims = live
             .frame
@@ -131,10 +137,11 @@ impl Desktop {
             "name": self.link.name, "width": dims.map(|r| r.width), "height": dims.map(|r| r.height),
             "display_state": if observed.is_some() { "ready" } else { "unavailable" },
             "guest_profile": self.profile.as_ref().map(|(name, _)| name),
-            "keyboard_state": {"ime_mode": null, "leds": null},
+            "keyboard_state": {"ime_mode": self.last_ime_mode, "leds": null},
             "capabilities": {
                 "literal_text_transport": if utf8 { Some("clipboard") } else if guest { Some("guest") } else { None },
-                "utf8_clipboard": utf8, "guest_text": guest, "preferred_encoding": config.encoding,
+                "utf8_clipboard": utf8, "guest_text": guest, "guest_unicode": windows_guest, "guest_ime": windows_guest,
+                "preferred_encoding": config.encoding,
                 "wire_encoding": wire_encoding, "engine": "rust-rfb", "refresh_strategy": self.strategy,
                 "fence": fence, "continuous_updates": continuous
             }
@@ -309,7 +316,33 @@ impl Desktop {
         let mut ref_frame = None;
         let mut out = if a["keyboard_fields"].is_array() {
             let leds = self.link.state.lock().leds.clone();
-            let (data, missing) = keyboard(a, leds)?;
+            let wants_ime = a["keyboard_fields"].as_array().is_some_and(|list| {
+                list.iter()
+                    .any(|v| matches!(v.as_str(), Some("ime_mode" | "character_width")))
+            });
+            let mut ime_report = None;
+            let mut ime_error = None;
+            if wants_ime
+                && let Some((_, profile)) = self
+                    .profile
+                    .as_ref()
+                    .filter(|(_, p)| p.guest_os == "windows")
+                    .cloned()
+            {
+                match self.guest.query_ime(&profile).await {
+                    Ok(report) => {
+                        if let Some(mode) = report["ime_mode"].as_str() {
+                            self.last_ime_mode = Some(mode.to_owned());
+                        }
+                        ime_report = Some(report);
+                    }
+                    Err(err) => ime_error = Some(format!("{err:#}")),
+                }
+            }
+            let (mut data, missing) = keyboard(a, leds, ime_report.as_ref())?;
+            if let Some(err) = ime_error {
+                data["keyboard"]["guest_ime_error"] = err.into();
+            }
             let mut out = Reply::json(data);
             if missing {
                 if shot.is_none() && self.ready {
@@ -419,10 +452,16 @@ impl Desktop {
             )?),
         };
         let can_clip = self.link.state.lock().clipboard.enabled;
+        let windows_guest = self
+            .profile
+            .as_ref()
+            .is_some_and(|(_, p)| p.guest_os == "windows");
         let route = match method {
+            "guest-unicode" => Some("guest-unicode"),
             "guest" => Some("guest"),
             "clipboard" if can_clip => Some("clipboard"),
             "auto" if can_clip => Some("clipboard"),
+            "auto" if windows_guest && focus.is_none() => Some("guest-unicode"),
             "auto" if self.profile.is_some() => Some("guest"),
             _ => None,
         };
@@ -432,9 +471,36 @@ impl Desktop {
             );
         }
         let route = route.context(
-            "literal input requires UTF-8 clipboard negotiation or a bound guest profile",
+            "literal input requires UTF-8 clipboard negotiation or a bound guest profile (for Windows ASCII over pure VNC, use vnc_type_keys with entry_mode=win-alt)",
         )?;
         self.screen()?;
+        if route == "guest-unicode" {
+            let (profile_name, profile) = self
+                .profile
+                .as_ref()
+                .context("no guest profile is bound")?
+                .clone();
+            if let Some((x, y)) = focus {
+                self.input.click(&self.link, x, y, 1, 1).await?;
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                self.screen()?;
+            }
+            let injected = self.guest.inject_unicode(&profile, text).await?;
+            let mut result = json!({
+                "submitted_characters": n,
+                "typed_characters": n,
+                "transport": "guest-unicode",
+                "paste_sent": false,
+                "unicode_sent": true,
+                "application_verified": false,
+                "guest_profile": profile_name
+            });
+            result
+                .as_object_mut()
+                .unwrap()
+                .extend(injected.as_object().unwrap().clone());
+            return Ok(result);
+        }
         let keys = chord(paste)?;
         self.input.validate_chord(&keys)?;
         let mut result = json!({"submitted_characters":n,"typed_characters":n,"transport":route,"paste_sent":true,"application_verified":false,"paste_key":paste});
@@ -522,7 +588,43 @@ impl Desktop {
                 }
                 Ok(Reply::json(receipt))
             }
-            "text" | "type" => Ok(Reply::json(self.literal(a, cfg).await?)),
+            "text" => Ok(Reply::json(self.literal(a, cfg).await?)),
+            "type_keys" => {
+                let started = Instant::now();
+                let screen = self.screen()?;
+                let ime = if let Some(target_ime) = a.optional("ime_mode") {
+                    ensure!(
+                        self.input.idle(),
+                        "release held keys and mouse buttons before text input"
+                    );
+                    let (_, profile) = self
+                        .profile
+                        .as_ref()
+                        .filter(|(_, p)| p.guest_os == "windows")
+                        .cloned()
+                        .context("ime_mode control requires a bound Windows guest profile; use entry_mode=win-alt for pure-VNC Windows ASCII")?;
+                    let report = self.guest.set_ime(&profile, target_ime).await?;
+                    if let Some(mode) = report["ime_mode"].as_str() {
+                        self.last_ime_mode = Some(mode.to_owned());
+                    }
+                    ensure!(
+                        report["applied"] == true,
+                        "foreground window did not switch IME mode to {target_ime}; use vnc_text or entry_mode=win-alt instead"
+                    );
+                    Some(report)
+                } else {
+                    None
+                };
+                let remaining = cfg.budget.saturating_sub(started.elapsed());
+                let mut out = self
+                    .input
+                    .act(&self.link, "type_keys", a, screen, remaining)
+                    .await?;
+                if let Some(report) = ime {
+                    out["ime"] = report;
+                }
+                Ok(Reply::json(out))
+            }
             other => {
                 let screen = if other == "wake" {
                     Rect::full(1, 1)

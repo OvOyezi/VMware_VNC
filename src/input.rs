@@ -13,28 +13,36 @@ use tokio::time::sleep;
 pub struct Chord {
     pub name: String,
     pub codes: Vec<u32>,
+    pub mod_count: usize,
 }
+
+const SHIFT_L: u32 = 0xffe1;
+const ALT_L: u32 = 0xffe9;
+const NUMLOCK: u32 = 0xff7f;
+const KEY_HOLD: Duration = Duration::from_millis(30);
+const MOD_SETTLE: Duration = Duration::from_millis(10);
+const INTER_KEY_GAP_CAP: Duration = Duration::from_millis(20);
+const NUMLOCK_WAIT: Duration = Duration::from_millis(500);
 
 const MODS: [(&str, u32); 8] = [
     ("ctrl", 0xffe3),
     ("ctrl_r", 0xffe4),
-    ("alt", 0xffe9),
+    ("alt", ALT_L),
     ("alt_r", 0xffea),
-    ("shift", 0xffe1),
+    ("shift", SHIFT_L),
     ("shift_r", 0xffe2),
     ("super", 0xffeb),
     ("super_r", 0xffec),
 ];
-const KEY_HOLD: Duration = Duration::from_millis(30);
 
 fn symbol(s: &str) -> Result<(String, u32)> {
     let name = s.to_ascii_lowercase();
     let named = match name.as_str() {
         "ctrl" | "control" | "control_l" | "ctrl_l" | "lctrl" => ("ctrl", 0xffe3),
         "ctrl_r" | "control_r" | "rctrl" => ("ctrl_r", 0xffe4),
-        "alt" | "alt_l" | "lalt" => ("alt", 0xffe9),
+        "alt" | "alt_l" | "lalt" => ("alt", ALT_L),
         "alt_r" | "ralt" | "altgr" => ("alt_r", 0xffea),
-        "shift" | "shift_l" | "lshift" => ("shift", 0xffe1),
+        "shift" | "shift_l" | "lshift" => ("shift", SHIFT_L),
         "shift_r" | "rshift" => ("shift_r", 0xffe2),
         "super" | "super_l" | "win" | "windows" | "meta" | "cmd" | "command" => ("super", 0xffeb),
         "super_r" | "win_r" | "meta_r" => ("super_r", 0xffec),
@@ -61,7 +69,7 @@ fn symbol(s: &str) -> Result<(String, u32)> {
         "slash" => ("slash", 47),
         "backslash" => ("backslash", 92),
         "capslock" | "caps_lock" => ("capslock", 0xffe5),
-        "numlock" | "num_lock" => ("numlock", 0xff7f),
+        "numlock" | "num_lock" => ("numlock", NUMLOCK),
         "scrolllock" | "scroll_lock" => ("scrolllock", 0xff14),
         "menu" => ("menu", 0xff67),
         "kp_enter" => ("kp_enter", 0xff8d),
@@ -104,6 +112,7 @@ fn symbol(s: &str) -> Result<(String, u32)> {
     };
     Ok((named.0.into(), named.1))
 }
+
 pub fn chord(text: &str) -> Result<Chord> {
     ensure!(
         !text.chars().any(char::is_control),
@@ -154,6 +163,7 @@ pub fn chord(text: &str) -> Result<Chord> {
     if shifted && !mods.contains(&5) {
         display.remove(&4);
     }
+    let mod_count = mods.len();
     let mut codes: Vec<_> = mods.iter().map(|i| MODS[*i].1).collect();
     let mut parts: Vec<String> = display.iter().map(|i| MODS[*i].0.into()).collect();
     let multi = parts.len() + tail.len() > 1;
@@ -172,7 +182,43 @@ pub fn chord(text: &str) -> Result<Chord> {
     Ok(Chord {
         name: parts.join("-"),
         codes,
+        mod_count,
     })
+}
+
+fn implicit_left_shift(c: &Chord) -> Option<u32> {
+    (c.mod_count == 1 && c.codes.len() == 2 && c.codes[0] == SHIFT_L).then(|| c.codes[1])
+}
+
+enum WinAltItem {
+    Key(u32),
+    AltCode(Vec<u32>),
+}
+
+fn parse_win_alt(text: &str) -> Result<Vec<WinAltItem>> {
+    let mut items = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                chars.next_if_eq(&'\n');
+                items.push(WinAltItem::Key(0xff0d));
+            }
+            '\n' => items.push(WinAltItem::Key(0xff0d)),
+            '\t' => items.push(WinAltItem::Key(0xff09)),
+            ' '..='~' => {
+                let digits = format!("{}", c as u32)
+                    .bytes()
+                    .map(|b| 0xffb0 + u32::from(b - b'0'))
+                    .collect();
+                items.push(WinAltItem::AltCode(digits));
+            }
+            _ => bail!(
+                "win-alt mode only supports printable ASCII, tab, and newline; use vnc_text for other characters"
+            ),
+        }
+    }
+    Ok(items)
 }
 
 #[derive(Default)]
@@ -182,6 +228,7 @@ pub struct Input {
     buttons: u8,
     position: (u32, u32),
 }
+
 pub(crate) fn button(name: &str) -> Result<u8> {
     match name {
         "left" => Ok(1),
@@ -190,37 +237,57 @@ pub(crate) fn button(name: &str) -> Result<u8> {
         _ => bail!("invalid mouse button"),
     }
 }
+
 impl Input {
     pub fn validate_chord(&self, c: &Chord) -> Result<()> {
-        self.free(c)
+        self.free_codes(&c.codes)
     }
     pub fn idle(&self) -> bool {
         self.pressed.is_empty() && self.buttons == 0
     }
-    fn free(&self, c: &Chord) -> Result<()> {
+    fn free_codes(&self, codes: &[u32]) -> Result<()> {
         ensure!(
-            !c.codes.iter().any(|key| self.pressed.contains(key)),
+            !codes.iter().any(|key| self.pressed.contains(key)),
             "chord overlaps held keys"
         );
         Ok(())
     }
-    async fn press(&mut self, link: &Link, c: &Chord) -> Result<()> {
-        self.free(c)?;
-        self.pressed.extend_from_slice(&c.codes);
-        if c.codes
+    async fn press_codes(&mut self, link: &Link, codes: &[u32]) -> Result<()> {
+        self.free_codes(codes)?;
+        self.pressed.extend_from_slice(codes);
+        if codes
             .iter()
-            .any(|code| matches!(code, 0xffe5 | 0xff7f | 0xff14))
+            .any(|&code| matches!(code, 0xffe5 | NUMLOCK | 0xff14))
         {
             link.state.lock().leds = None;
         }
-        Self::send_chord(link, &c.codes, true).await
+        Self::send_codes(link, codes, true).await
     }
-    async fn release(&mut self, link: &Link, c: &Chord) -> Result<()> {
-        Self::send_chord(link, &c.codes, false).await?;
-        self.pressed.retain(|code| !c.codes.contains(code));
+    async fn release_codes(&mut self, link: &Link, codes: &[u32]) -> Result<()> {
+        Self::send_codes(link, codes, false).await?;
+        self.pressed.retain(|code| !codes.contains(code));
         Ok(())
     }
-    async fn send_chord(link: &Link, codes: &[u32], down: bool) -> Result<()> {
+    async fn press(&mut self, link: &Link, c: &Chord) -> Result<()> {
+        self.free_codes(&c.codes)?;
+        if c.mod_count == 0 || c.mod_count == c.codes.len() {
+            return self.press_codes(link, &c.codes).await;
+        }
+        let (mods, keys) = c.codes.split_at(c.mod_count);
+        self.press_codes(link, mods).await?;
+        sleep(MOD_SETTLE).await;
+        self.press_codes(link, keys).await
+    }
+    async fn release(&mut self, link: &Link, c: &Chord) -> Result<()> {
+        if c.mod_count == 0 || c.mod_count == c.codes.len() {
+            return self.release_codes(link, &c.codes).await;
+        }
+        let (mods, keys) = c.codes.split_at(c.mod_count);
+        self.release_codes(link, keys).await?;
+        sleep(MOD_SETTLE).await;
+        self.release_codes(link, mods).await
+    }
+    async fn send_codes(link: &Link, codes: &[u32], down: bool) -> Result<()> {
         if let [single] = codes {
             return link.send(&rfb::key(*single, down)).await;
         }
@@ -242,6 +309,13 @@ impl Input {
             sleep(hold).await;
         }
         self.release(link, c).await
+    }
+    async fn tap_code(&mut self, link: &Link, code: u32, hold: Duration) -> Result<()> {
+        self.press_codes(link, &[code]).await?;
+        if !hold.is_zero() {
+            sleep(hold).await;
+        }
+        self.release_codes(link, &[code]).await
     }
     async fn motion(&mut self, link: &Link, x: u32, y: u32, mask: u8) -> Result<()> {
         self.position = (x, y);
@@ -444,12 +518,18 @@ impl Input {
         };
         check_caps()?;
         let minimum_delay = match mode {
-            "direct" => 10,
+            "direct" | "win-alt" => 10,
             "richedit-hex" => 20,
             "gtk-hex" => 40,
             _ => bail!("unknown keyboard entry mode"),
         };
         let delay = Duration::from_millis(delay.max(minimum_delay) as u64);
+        let gap = delay.min(INTER_KEY_GAP_CAP);
+        if mode == "win-alt" {
+            return self
+                .type_win_alt(link, text, delay, gap, budget, &check_caps)
+                .await;
+        }
         let mut strokes = Vec::new();
         let mut chars = text.chars().peekable();
         while let Some(c) = chars.next() {
@@ -486,30 +566,279 @@ impl Input {
                     strokes.push(chord("enter")?);
                 }
             }
-            ensure!(
-                delay * strokes.len() as u32 <= budget,
-                "expanded keyboard input exceeds action budget"
-            );
         }
         for stroke in &strokes {
-            self.free(stroke)?;
+            self.free_codes(&stroke.codes)?;
         }
-        for c in &strokes {
-            check_caps()?;
-            self.stroke(link, c, delay).await?;
+        let planned = if mode == "direct" {
+            direct_duration(&strokes, delay, gap)
+        } else {
+            chord_sequence_duration(&strokes, delay, gap)
+        };
+        ensure!(
+            planned <= budget,
+            "expanded keyboard input exceeds action budget"
+        );
+        if mode == "direct" {
+            self.send_direct(link, &strokes, delay, gap, &check_caps)
+                .await?;
+        } else {
+            for (i, c) in strokes.iter().enumerate() {
+                check_caps()?;
+                self.stroke(link, c, delay).await?;
+                if i + 1 < strokes.len() {
+                    sleep(gap).await;
+                }
+            }
         }
         check_caps()?;
         let n = text.chars().count();
-        let mut out = json!({"submitted_characters":n,"typed_characters":n,"effective_key_delay_ms":delay.as_millis() as u64,"transport":"keys","input_method_sensitive":true,"paste_sent":false,"application_verified":false});
+        let mut out = json!({
+            "submitted_characters": n,
+            "typed_characters": n,
+            "effective_key_delay_ms": delay.as_millis() as u64,
+            "inter_key_gap_ms": gap.as_millis() as u64,
+            "transport": "keys",
+            "input_method_sensitive": true,
+            "paste_sent": false,
+            "application_verified": false
+        });
         if mode != "direct" {
             out["entry_mode"] = mode.into();
             out["key_strokes"] = strokes.len().into();
         }
         if mode == "gtk-hex" {
             out["next_action"] = "Check the resulting text. When the active input method intercepts GTK Unicode composition, use vnc_text with a negotiated clipboard or a bound guest profile.".into();
+        } else if mode == "richedit-hex" {
+            out["next_action"] = "Check the resulting text. Active Chinese input methods intercept lowercase hex letters a-f; use vnc_text or entry_mode=win-alt for Windows ASCII.".into();
         }
         Ok(out)
     }
+
+    async fn send_direct(
+        &mut self,
+        link: &Link,
+        strokes: &[Chord],
+        delay: Duration,
+        gap: Duration,
+        check_caps: &impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        // Hold Shift_L across consecutive shifted characters to avoid per-character Shift
+        // flapping, which can trigger standalone-Shift IME toggles under VMware VNC load.
+        let mut shift_held = false;
+        for (i, stroke) in strokes.iter().enumerate() {
+            check_caps()?;
+            let has_next = i + 1 < strokes.len();
+            if let Some(key) = implicit_left_shift(stroke) {
+                if !shift_held {
+                    self.press_codes(link, &[SHIFT_L]).await?;
+                    sleep(MOD_SETTLE).await;
+                    shift_held = true;
+                }
+                self.tap_code(link, key, delay).await?;
+                let next_shifted = strokes
+                    .get(i + 1)
+                    .is_some_and(|next| implicit_left_shift(next).is_some());
+                if next_shifted {
+                    sleep(gap).await;
+                } else {
+                    sleep(MOD_SETTLE).await;
+                    self.release_codes(link, &[SHIFT_L]).await?;
+                    shift_held = false;
+                    if has_next {
+                        sleep(gap).await;
+                    }
+                }
+            } else {
+                self.stroke(link, stroke, delay).await?;
+                if has_next {
+                    sleep(gap).await;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn type_win_alt(
+        &mut self,
+        link: &Link,
+        text: &str,
+        delay: Duration,
+        gap: Duration,
+        budget: Duration,
+        check_caps: &impl Fn() -> Result<()>,
+    ) -> Result<Value> {
+        let items = parse_win_alt(text)?;
+        let needs_num_lock = items
+            .iter()
+            .any(|item| matches!(item, WinAltItem::AltCode(_)));
+        let toggle_num_lock = if needs_num_lock {
+            let num_lock = link
+                .state
+                .lock()
+                .leds
+                .as_ref()
+                .and_then(|v| v["num_lock"].as_bool())
+                .context("win-alt requires known Num Lock LED state from the VNC server")?;
+            !num_lock
+        } else {
+            false
+        };
+        let planned = win_alt_duration(&items, delay, gap, toggle_num_lock);
+        ensure!(
+            planned <= budget,
+            "expanded keyboard input exceeds action budget"
+        );
+        if toggle_num_lock {
+            self.tap_code(link, NUMLOCK, KEY_HOLD).await?;
+            let confirmed = link
+                .await_led("num_lock", true, NUMLOCK_WAIT.min(budget))
+                .await?;
+            ensure!(
+                confirmed,
+                "could not confirm Num Lock ON before win-alt input"
+            );
+            sleep(gap).await;
+        }
+        let mut strokes = usize::from(toggle_num_lock) * 2;
+        let typed = async {
+            for (i, item) in items.iter().enumerate() {
+                check_caps()?;
+                match item {
+                    WinAltItem::Key(code) => {
+                        self.tap_code(link, *code, delay).await?;
+                        strokes += 1;
+                    }
+                    WinAltItem::AltCode(digits) => {
+                        self.press_codes(link, &[ALT_L]).await?;
+                        sleep(MOD_SETTLE).await;
+                        for (j, &kp) in digits.iter().enumerate() {
+                            self.tap_code(link, kp, delay).await?;
+                            strokes += 1;
+                            if j + 1 < digits.len() {
+                                sleep(gap).await;
+                            }
+                        }
+                        sleep(MOD_SETTLE).await;
+                        self.release_codes(link, &[ALT_L]).await?;
+                    }
+                }
+                if i + 1 < items.len() {
+                    sleep(gap).await;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        let restore = if toggle_num_lock {
+            sleep(gap).await;
+            let result = self.tap_code(link, NUMLOCK, KEY_HOLD).await;
+            if result.is_ok() {
+                let _ = link
+                    .await_led("num_lock", false, NUMLOCK_WAIT.min(budget))
+                    .await;
+            }
+            result
+        } else {
+            Ok(())
+        };
+        typed?;
+        restore?;
+        check_caps()?;
+        let n = text.chars().count();
+        Ok(json!({
+            "submitted_characters": n,
+            "typed_characters": n,
+            "effective_key_delay_ms": delay.as_millis() as u64,
+            "inter_key_gap_ms": gap.as_millis() as u64,
+            "entry_mode": "win-alt",
+            "key_strokes": strokes,
+            "num_lock_toggled": toggle_num_lock,
+            "transport": "keys",
+            "input_method_sensitive": false,
+            "paste_sent": false,
+            "application_verified": false
+        }))
+    }
+}
+
+fn chord_duration(c: &Chord, hold: Duration) -> Duration {
+    if c.mod_count > 0 && c.mod_count < c.codes.len() {
+        hold + MOD_SETTLE * 2
+    } else {
+        hold
+    }
+}
+
+fn chord_sequence_duration(strokes: &[Chord], hold: Duration, gap: Duration) -> Duration {
+    let mut total = Duration::ZERO;
+    for (i, c) in strokes.iter().enumerate() {
+        total += chord_duration(c, hold);
+        if i + 1 < strokes.len() {
+            total += gap;
+        }
+    }
+    total
+}
+
+fn direct_duration(strokes: &[Chord], hold: Duration, gap: Duration) -> Duration {
+    let mut total = Duration::ZERO;
+    let mut shift_held = false;
+    for (i, stroke) in strokes.iter().enumerate() {
+        let has_next = i + 1 < strokes.len();
+        if implicit_left_shift(stroke).is_some() {
+            if !shift_held {
+                total += MOD_SETTLE;
+                shift_held = true;
+            }
+            total += hold;
+            let next_shifted = strokes
+                .get(i + 1)
+                .is_some_and(|next| implicit_left_shift(next).is_some());
+            if next_shifted {
+                total += gap;
+            } else {
+                total += MOD_SETTLE;
+                shift_held = false;
+                if has_next {
+                    total += gap;
+                }
+            }
+        } else {
+            total += chord_duration(stroke, hold);
+            if has_next {
+                total += gap;
+            }
+        }
+    }
+    total
+}
+
+fn win_alt_duration(
+    items: &[WinAltItem],
+    hold: Duration,
+    gap: Duration,
+    toggle_num_lock: bool,
+) -> Duration {
+    let mut total = if toggle_num_lock {
+        KEY_HOLD * 2 + gap * 2
+    } else {
+        Duration::ZERO
+    };
+    for (i, item) in items.iter().enumerate() {
+        match item {
+            WinAltItem::Key(_) => total += hold,
+            WinAltItem::AltCode(digits) => {
+                total += MOD_SETTLE * 2
+                    + hold * digits.len() as u32
+                    + gap * digits.len().saturating_sub(1) as u32;
+            }
+        }
+        if i + 1 < items.len() {
+            total += gap;
+        }
+    }
+    total
 }
 
 #[cfg(test)]
@@ -530,5 +859,25 @@ mod tests {
         assert_eq!(chord("\u{a0}").unwrap().codes, [0xa0]);
         assert_eq!(chord("\u{2009}").unwrap().codes, [0x0100_2009]);
         assert_eq!(chord(" ctrl + a ").unwrap().codes, [0xffe3, 0x61]);
+    }
+
+    #[test]
+    fn chord_tracks_modifier_prefix_and_win_alt_rejects_non_ascii() {
+        let upper = chord("A").unwrap();
+        assert_eq!(upper.codes, [SHIFT_L, b'A' as u32]);
+        assert_eq!(upper.mod_count, 1);
+        assert_eq!(implicit_left_shift(&upper), Some(b'A' as u32));
+
+        let lower = chord("a").unwrap();
+        assert_eq!(lower.mod_count, 0);
+        assert_eq!(implicit_left_shift(&lower), None);
+
+        let items = parse_win_alt("Ah\r\n\t").unwrap();
+        assert_eq!(items.len(), 4);
+        assert!(matches!(&items[0], WinAltItem::AltCode(d) if d == &[0xffb6, 0xffb5]));
+        assert!(matches!(&items[1], WinAltItem::AltCode(d) if d == &[0xffb1, 0xffb0, 0xffb4]));
+        assert!(matches!(&items[2], WinAltItem::Key(0xff0d)));
+        assert!(matches!(&items[3], WinAltItem::Key(0xff09)));
+        assert!(parse_win_alt("中").is_err());
     }
 }

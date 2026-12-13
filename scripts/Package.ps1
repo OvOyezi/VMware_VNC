@@ -6,7 +6,7 @@ param(
     [Parameter(Mandatory)][string]$LinuxHelper,
     [Parameter(Mandatory)][string]$RuntimeLicenses,
     [ValidateSet('x86_64-pc-windows-gnu','x86_64-pc-windows-msvc','x86_64-pc-windows-gnullvm')]
-    [string[]]$WindowsTarget = @('x86_64-pc-windows-gnu','x86_64-pc-windows-msvc','x86_64-pc-windows-gnullvm'),
+    [string[]]$WindowsTarget = @('x86_64-pc-windows-msvc'),
     [string]$OutputDirectory
 )
 $ErrorActionPreference='Stop'
@@ -24,7 +24,7 @@ try {
     [IO.File]::Copy($App,(Join-Path $stage 'vmware-vnc.exe'))
     [IO.File]::Copy($WindowsHelper,(Join-Path $stage 'helpers/vmware-vnc-guest.exe'))
     [IO.File]::Copy($LinuxHelper,(Join-Path $stage 'helpers/vmware-vnc-guest-linux-x86_64'))
-    foreach ($name in 'LICENSE','README.md','CHANGELOG.md','SKILL.md','references','docs','agents') {
+    foreach ($name in 'LICENSE','README.md','CHANGELOG.md','SKILL.md','references','docs') {
         Copy-Item -LiteralPath (Join-Path $root $name) -Destination $stage -Recurse
     }
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Get-McpConfig.ps1') -Destination (Join-Path $stage 'scripts')

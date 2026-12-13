@@ -468,6 +468,36 @@ impl Link {
         .await
         .unwrap_or(Ok(false))
     }
+    pub async fn await_led(&self, field: &str, expected: bool, duration: Duration) -> Result<bool> {
+        let mut rx = self.updates.clone();
+        rx.borrow_and_update();
+        timeout(duration, async {
+            // VMware VNC only flushes LED pseudo-rectangles in response to a FramebufferUpdateRequest.
+            let mut probe = tokio::time::interval(Duration::from_millis(40));
+            probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                let can_probe = {
+                    let s = self.state.lock();
+                    ensure!(s.connected, "connection closed while waiting for LED state");
+                    if s.leds.as_ref().and_then(|v| v[field].as_bool()) == Some(expected) {
+                        return Ok::<_, anyhow::Error>(true);
+                    }
+                    s.capture.is_none()
+                };
+                tokio::select! {
+                    biased;
+                    changed = rx.changed() => {
+                        changed?;
+                    }
+                    _ = probe.tick(), if can_probe => {
+                        self.send(&request_packet(Rect::full(1, 1), true)).await?;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or(Ok(false))
+    }
 }
 struct ProtocolReply {
     data: Vec<u8>,

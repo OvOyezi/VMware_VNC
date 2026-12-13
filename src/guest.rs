@@ -27,7 +27,8 @@ pub fn discovery() -> (&'static str, Option<PathBuf>) {
     for name in ["ProgramFiles", "ProgramFiles(x86)"] {
         if let Some(dir) = std::env::var_os(name) {
             let p = PathBuf::from(dir)
-                .join("VMware/VMware Workstation")
+                .join("VMware")
+                .join("VMware Workstation")
                 .join(exe);
             if p.is_file() {
                 return (name, Some(p));
@@ -202,13 +203,66 @@ struct Prepared {
     cleanup: Result<()>,
 }
 
+enum GuestAction {
+    Clipboard(String),
+    Unicode(String),
+    ImeQuery,
+    ImeSet(String),
+}
+
 impl Preparation {
     pub async fn prepare(&mut self, profile: &Profile, text: &str) -> Result<Value> {
         self.start(
             Guest::new(profile)?,
             helper(&profile.guest_os)?,
             profile.clone(),
-            text.to_owned(),
+            GuestAction::Clipboard(text.to_owned()),
+        )
+        .await
+    }
+
+    pub async fn inject_unicode(&mut self, profile: &Profile, text: &str) -> Result<Value> {
+        ensure!(
+            profile.guest_os == "windows",
+            "guest Unicode injection requires a Windows guest profile"
+        );
+        self.start(
+            Guest::new(profile)?,
+            helper(&profile.guest_os)?,
+            profile.clone(),
+            GuestAction::Unicode(text.to_owned()),
+        )
+        .await
+    }
+
+    pub async fn query_ime(&mut self, profile: &Profile) -> Result<Value> {
+        ensure!(
+            profile.guest_os == "windows",
+            "guest IME inspection requires a Windows guest profile"
+        );
+        self.start(
+            Guest::new(profile)?,
+            helper(&profile.guest_os)?,
+            profile.clone(),
+            GuestAction::ImeQuery,
+        )
+        .await
+    }
+
+    pub async fn set_ime(&mut self, profile: &Profile, mode: &str) -> Result<Value> {
+        ensure!(
+            profile.guest_os == "windows",
+            "guest IME control requires a Windows guest profile"
+        );
+        ensure!(
+            matches!(mode, "alphanumeric" | "native"),
+            "unsupported IME mode"
+        );
+        self.start(
+            Guest::new(profile)?,
+            helper(&profile.guest_os)?,
+            profile.clone(),
+            GuestAction::ImeSet(mode.to_owned()),
         )
         .await
     }
@@ -218,7 +272,7 @@ impl Preparation {
         guest: impl Vmrun,
         bin: PathBuf,
         profile: Profile,
-        text: String,
+        action: GuestAction,
     ) -> Result<Value> {
         ensure!(
             self.worker.is_none(),
@@ -227,7 +281,7 @@ impl Preparation {
         let cancel = CancellationToken::new();
         let guard = cancel.clone().drop_guard();
         let task = self.worker.insert(tokio::spawn(async move {
-            stage(guest, &bin, &profile, &text, cancel).await
+            stage(guest, &bin, &profile, action, cancel).await
         }));
         let done = task.await;
         self.worker.take();
@@ -271,23 +325,52 @@ async fn stage(
     guest: impl Vmrun,
     bin: &Path,
     p: &Profile,
-    text: &str,
+    action: GuestAction,
     cancel: CancellationToken,
 ) -> Result<Prepared> {
-    ensure!(!text.contains('\0'), "literal text cannot contain NUL");
+    use sha2::{Digest, Sha256};
     let private = tempfile::tempdir()?;
     let input = private.path().join("request.json");
     let result = private.path().join("reply.json");
     let token = uuid::Uuid::new_v4().simple().to_string();
-    let lf = text.replace("\r\n", "\n").replace('\r', "\n");
-    let normalized = if p.guest_os == "windows" {
-        lf.replace('\n', "\r\n")
-    } else {
-        lf
+    let (request, expected_hash) = match &action {
+        GuestAction::Clipboard(text) => {
+            ensure!(!text.contains('\0'), "literal text cannot contain NUL");
+            let lf = text.replace("\r\n", "\n").replace('\r', "\n");
+            let normalized = if p.guest_os == "windows" {
+                lf.replace('\n', "\r\n")
+            } else {
+                lf
+            };
+            let hash = format!("{:x}", Sha256::digest(normalized.as_bytes()));
+            let req = json!({
+                "action": "clipboard",
+                "text": normalized,
+                "token": token,
+                "clipboard_backend": p.clipboard_backend,
+                "display": p.display,
+                "xauthority": p.xauthority,
+                "wayland_display": p.wayland_display
+            });
+            (req, Some(hash))
+        }
+        GuestAction::Unicode(text) => {
+            ensure!(!text.contains('\0'), "literal text cannot contain NUL");
+            let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+            let hash = format!("{:x}", Sha256::digest(normalized.as_bytes()));
+            let req = json!({
+                "action": "unicode",
+                "text": normalized,
+                "token": token
+            });
+            (req, Some(hash))
+        }
+        GuestAction::ImeQuery => (json!({"action": "ime_query", "token": token}), None),
+        GuestAction::ImeSet(mode) => (
+            json!({"action": "ime_set", "mode": mode, "token": token}),
+            None,
+        ),
     };
-    use sha2::{Digest, Sha256};
-    let expected_hash = format!("{:x}", Sha256::digest(normalized.as_bytes()));
-    let request = json!({"text":normalized,"token":token,"clipboard_backend":p.clipboard_backend,"display":p.display,"xauthority":p.xauthority,"wayland_display":p.wayland_display});
     std::fs::write(&input, serde_json::to_vec(&request)?)?;
     let windows = p.guest_os == "windows";
     let temp = if windows {
@@ -361,22 +444,57 @@ async fn stage(
         let report: Value = serde_json::from_slice(&std::fs::read(&result)?)?;
         ensure!(
             report["token"] == token && report["verified"] == true,
-            "guest clipboard readback did not verify the text"
+            "{}",
+            report["error"]
+                .as_str()
+                .unwrap_or("guest helper did not verify the operation")
         );
-        ensure!(
-            report["sha256"] == expected_hash,
-            "guest readback digest differs from the request"
-        );
-        let mut receipt = json!({
-            "clipboard_verified": true,
-            "clipboard_sha256": expected_hash,
-            "guest_os": p.guest_os,
-            "temporary_files_removed": true
-        });
-        if !windows {
-            receipt["clipboard_backend"] = report["backend"].clone();
+        match (&action, expected_hash) {
+            (GuestAction::Clipboard(_), Some(expected)) => {
+                ensure!(
+                    report["sha256"] == expected,
+                    "guest readback digest differs from the request"
+                );
+                let mut receipt = json!({
+                    "clipboard_verified": true,
+                    "clipboard_sha256": expected,
+                    "guest_os": p.guest_os,
+                    "temporary_files_removed": true
+                });
+                if !windows {
+                    receipt["clipboard_backend"] = report["backend"].clone();
+                }
+                Ok(receipt)
+            }
+            (GuestAction::Unicode(_), Some(expected)) => {
+                ensure!(
+                    report["blocked"] != true,
+                    "SendInput was blocked by the guest desktop (possible UIPI elevation mismatch); use method=guest for clipboard paste"
+                );
+                ensure!(
+                    report["sha256"] == expected,
+                    "guest Unicode digest differs from the request"
+                );
+                Ok(json!({
+                    "unicode_verified": true,
+                    "unicode_sha256": expected,
+                    "events_sent": report["events_sent"],
+                    "guest_os": p.guest_os,
+                    "temporary_files_removed": true
+                }))
+            }
+            (GuestAction::ImeQuery | GuestAction::ImeSet(_), None) => {
+                let mut receipt = report;
+                if let Some(obj) = receipt.as_object_mut() {
+                    obj.remove("token");
+                    obj.remove("verified");
+                    obj.insert("guest_os".into(), p.guest_os.clone().into());
+                    obj.insert("temporary_files_removed".into(), true.into());
+                }
+                Ok(receipt)
+            }
+            _ => unreachable!(),
         }
-        Ok(receipt)
     }
     .await;
     let mut cleanup = guest.call("deleteDirectoryInGuest", &[&directory]).await;
@@ -439,7 +557,12 @@ mod tests {
             "host='127.0.0.1'\nport=5900\nvmx='fixture.vmx'\nguest_os='windows'\nguest_temp_dir='C:/fixture'",
         ).unwrap();
         let mut preparation = Preparation::default();
-        let operation = preparation.start(guest.clone(), "helper".into(), profile, "sample".into());
+        let operation = preparation.start(
+            guest.clone(),
+            "helper".into(),
+            profile,
+            GuestAction::Clipboard("sample".into()),
+        );
         let mut operation = Box::pin(operation);
         tokio::select! {
             _ = guest.entered.notified() => {}
@@ -503,5 +626,79 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    struct ReplyGuest {
+        reply: Mutex<Option<Value>>,
+        request: Mutex<Option<Value>>,
+    }
+    impl Vmrun for Arc<ReplyGuest> {
+        async fn call(&self, op: &str, args: &[&str]) -> Result<()> {
+            match op {
+                "copyFileFromHostToGuest" if args[1].ends_with("request.json") => {
+                    let req: Value = serde_json::from_slice(&std::fs::read(args[0])?)?;
+                    *self.request.lock().unwrap() = Some(req);
+                }
+                "copyFileFromGuestToHost" => {
+                    let req = self.request.lock().unwrap().clone().unwrap();
+                    let mut reply = self.reply.lock().unwrap().clone().unwrap();
+                    reply["token"] = req["token"].clone();
+                    std::fs::write(args[1], serde_json::to_vec(&reply)?)?;
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn unicode_uipi_block_surfaces_explicit_error_and_ime_reports_state() {
+        let profile: Profile = toml::from_str(
+            "host='127.0.0.1'\nport=5900\nvmx='fixture.vmx'\nguest_os='windows'\nguest_temp_dir='C:/fixture'\nusername_env='U'\npassword_env='P'",
+        )
+        .unwrap();
+        let blocked_guest = Arc::new(ReplyGuest {
+            reply: Mutex::new(Some(json!({
+                "verified": true,
+                "blocked": true,
+                "events_sent": 0,
+                "sha256": "unused"
+            }))),
+            request: Mutex::new(None),
+        });
+        let mut prep = Preparation::default();
+        let err = prep
+            .start(
+                blocked_guest,
+                "helper".into(),
+                profile.clone(),
+                GuestAction::Unicode("abc".into()),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("UIPI"));
+
+        let ime_guest = Arc::new(ReplyGuest {
+            reply: Mutex::new(Some(json!({
+                "verified": true,
+                "backend": "windows-ime",
+                "ime_mode": "alphanumeric",
+                "character_width": "half",
+                "applied": true
+            }))),
+            request: Mutex::new(None),
+        });
+        let report = prep
+            .start(
+                ime_guest,
+                "helper".into(),
+                profile,
+                GuestAction::ImeSet("alphanumeric".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(report["ime_mode"], "alphanumeric");
+        assert_eq!(report["applied"], true);
+        assert_eq!(report["temporary_files_removed"], true);
     }
 }

@@ -82,8 +82,11 @@ fn field(name: &str) -> Value {
         "frame_id" | "reference_id" => maybe(json!({"type":"string"})),
         "focus_x" | "focus_y" => maybe(json!({"type":"integer"})),
         "expect_caps_lock" => maybe(json!({"type":"boolean"})),
-        "entry_mode" => choice(&["direct", "richedit-hex", "gtk-hex"], "direct"),
-        "method" => choice(&["auto", "clipboard", "guest"], "auto"),
+        "ime_mode" => maybe(
+            json!({"type":"string","enum":["alphanumeric","native"],"description":"Switch Windows guest IME mode via a bound Windows guest profile before typing."}),
+        ),
+        "entry_mode" => choice(&["direct", "win-alt", "richedit-hex", "gtk-hex"], "direct"),
+        "method" => choice(&["auto", "clipboard", "guest", "guest-unicode"], "auto"),
         "paste_key" => choice(
             &["ctrl-v", "ctrl-shift-v", "shift-insert", "meta-v"],
             "ctrl-v",
@@ -198,18 +201,13 @@ pub fn tools() -> BTreeMap<String, Spec> {
         ),
         (
             "type_keys",
-            "Type physical keys into the focused control. Layout and IME can change the text; use vnc_text for literal characters.",
-            "text delay_ms entry_mode expect_caps_lock",
+            "Type physical keys into the focused control. Use entry_mode=win-alt for IME-immune Windows ASCII over pure VNC, ime_mode with a Windows guest profile, or vnc_text for exact Unicode text.",
+            "text delay_ms entry_mode expect_caps_lock ime_mode",
         ),
         (
             "text",
-            "Paste exact text using a negotiated clipboard or a bound guest helper.",
+            "Submit exact literal text using a negotiated UTF-8 clipboard or a bound guest helper (clipboard paste or Windows Unicode SendInput).",
             "text method paste_key focus_x focus_y",
-        ),
-        (
-            "type",
-            "Paste exact text into the selected desktop.",
-            "text delay_ms method paste_key focus_x focus_y",
         ),
         (
             "clipboard_get",
@@ -241,12 +239,6 @@ pub fn tools() -> BTreeMap<String, Spec> {
             if op == "wait_for" && k == "pixel_threshold" {
                 f["default"] = 8.into();
             }
-            if op == "type" && k == "delay_ms" {
-                f["minimum"] = 0.into();
-                f["maximum"] = 0.into();
-                f["description"] =
-                    "Use 0 for clipboard paste. Use vnc_type_keys for delayed key input.".into();
-            }
             if let Some(default) = f.get("default").cloned() {
                 if default.is_null() {
                     f.as_object_mut().unwrap().remove("default");
@@ -261,10 +253,7 @@ pub fn tools() -> BTreeMap<String, Spec> {
         if !required.is_empty() {
             schema["required"] = json!(required);
         }
-        if matches!(
-            op,
-            "type" | "type_keys" | "text" | "click" | "click_if_matches"
-        ) {
+        if matches!(op, "type_keys" | "text" | "click" | "click_if_matches") {
             schema["additionalProperties"] = false.into();
         }
         out.insert(

@@ -43,7 +43,7 @@ impl Config {
             Some(s) if s.is_empty() => None,
             Some(s) => Some(s.into()),
             None if cfg!(windows) => env::var_os("LOCALAPPDATA")
-                .map(|p| PathBuf::from(p).join("vmware-vnc/profiles.toml"))
+                .map(|p| PathBuf::from(p).join("vmware-vnc").join("profiles.toml"))
                 .filter(|p| p.is_file()),
             None => None,
         };

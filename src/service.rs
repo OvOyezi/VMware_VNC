@@ -305,6 +305,19 @@ impl Service {
         } else {
             Endpoint::parse(&self.cfg.host, self.cfg.port, &self.cfg.url)?
         };
+        let profile = if profile.is_some() || endpoint.kind != "tcp" || self.cfg.profiles.is_none()
+        {
+            profile
+        } else {
+            let all = self.profiles().await?;
+            let mut matched = all.iter().filter(|(_, p)| {
+                p.host.eq_ignore_ascii_case(&endpoint.host) && p.port == endpoint.port
+            });
+            match (matched.next(), matched.next()) {
+                (Some((k, p)), None) => Some((k.clone(), p.clone())),
+                _ => None,
+            }
+        };
         Ok((endpoint, profile))
     }
     pub async fn call(

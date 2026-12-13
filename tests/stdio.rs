@@ -58,7 +58,7 @@ fn check_stdio(version: &str, structured: bool) {
         .iter()
         .map(|item| item["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 26);
+    assert_eq!(names.len(), 25);
     assert!(names.contains("vnc_click_if_matches"));
     assert!(names.contains("vnc_inspect") && names.contains("vnc_text"));
     let result = exchange(
@@ -149,8 +149,25 @@ fn portable_tool_schemas_preserve_server_validation_and_defaults() {
         assert!(inspect.parse(invalid).is_err());
     }
     assert!(
-        tools["vnc_type"]
+        tools["vnc_text"]
             .parse(json!({"text":"abc","delay_ms":1}))
+            .is_err()
+    );
+    assert_eq!(
+        tools["vnc_text"]
+            .parse(json!({"text":"abc","method":"guest-unicode"}))
+            .unwrap()["method"],
+        "guest-unicode"
+    );
+    assert_eq!(
+        tools["vnc_type_keys"]
+            .parse(json!({"text":"abc","entry_mode":"win-alt","ime_mode":"alphanumeric"}))
+            .unwrap()["entry_mode"],
+        "win-alt"
+    );
+    assert!(
+        tools["vnc_type_keys"]
+            .parse(json!({"text":"abc","ime_mode":"invalid"}))
             .is_err()
     );
     assert!(

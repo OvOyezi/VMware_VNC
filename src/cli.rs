@@ -157,18 +157,19 @@ pub fn parser() -> Command {
             "type-keys" => c
                 .arg(position("text"))
                 .arg(integer("delay-ms"))
-                .arg(choice("entry-mode", &["direct", "gtk-hex", "richedit-hex"]))
-                .arg(choice("expect-caps-lock", &["on", "off"])),
+                .arg(choice(
+                    "entry-mode",
+                    &["direct", "win-alt", "richedit-hex", "gtk-hex"],
+                ))
+                .arg(choice("expect-caps-lock", &["on", "off"]))
+                .arg(choice("ime-mode", &["alphanumeric", "native"])),
             "text" => c
-                .visible_alias("type")
                 .arg(Arg::new("text").required_unless_present("text-file"))
                 .arg(option("text-file").conflicts_with("text"))
-                .arg(choice("method", &["auto", "clipboard", "guest"]))
-                .arg(
-                    integer("delay-ms")
-                        .value_parser(value_parser!(i64).range(0..=0))
-                        .hide(true),
-                )
+                .arg(choice(
+                    "method",
+                    &["auto", "clipboard", "guest", "guest-unicode"],
+                ))
                 .arg(choice(
                     "paste-key",
                     &["ctrl-v", "ctrl-shift-v", "shift-insert", "meta-v"],
@@ -224,6 +225,7 @@ fn args(m: &ArgMatches) -> Result<Value> {
         "key",
         "text",
         "entry-mode",
+        "ime-mode",
         "method",
         "paste-key",
     ] {

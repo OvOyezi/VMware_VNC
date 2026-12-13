@@ -4,7 +4,7 @@ param(
     [Parameter(Mandatory)][string]$Destination,
     [Parameter(Mandatory)][string]$RuntimeLicenses,
     [ValidateSet('x86_64-pc-windows-gnu','x86_64-pc-windows-msvc','x86_64-pc-windows-gnullvm')]
-    [string[]]$WindowsTarget = @('x86_64-pc-windows-gnu','x86_64-pc-windows-msvc','x86_64-pc-windows-gnullvm')
+    [string[]]$WindowsTarget = @('x86_64-pc-windows-msvc')
 )
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot
@@ -41,9 +41,6 @@ $rows=foreach ($pkg in ($metadata.packages | Where-Object { $_.source -and $used
         $out=Join-Path $target $relative
         [void][IO.Directory]::CreateDirectory((Split-Path $out))
         [IO.File]::Copy($file.FullName,$out,$true)
-    }
-    if ($pkg.name -eq 'r-efi') {
-        [IO.File]::Copy((Join-Path $root 'LICENSE'),(Join-Path $target 'LICENSE-APACHE'),$true)
     }
     [pscustomobject]@{package=$pkg.name;version=$pkg.version;license=$pkg.license}
 }

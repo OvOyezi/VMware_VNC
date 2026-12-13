@@ -13,13 +13,13 @@
 
 | 工作台 | 如何接入 |
 | --- | --- |
-| Antigravity、Claude Code、Cursor | 在支持 `mcpServers` 的配置入口使用 `Get-McpConfig.ps1 -Format McpServersJson` 的输出。 |
+| Antigravity、Claude Code、Cursor | 在支持 `mcpServers` 的配置入口使用 `Get-McpConfig.ps1`（默认 `-Format McpServersJson`）的输出。 |
 | DeepSeek Harness | 使用官方 `@deepseek-ai/dsh-mcp-client`，将 `serverName` 设为 `vmware_vnc`，`transport` 设为 `stdio`，填写上述 `command` 和 `args`。视觉会话还需要工作台的附件服务和声明支持图片输入的模型。 |
 | VS Code | 使用 `Get-McpConfig.ps1 -Format VSCode` 生成 `servers` 配置。 |
 | OpenCode | 使用 `Get-McpConfig.ps1 -Format OpenCode` 生成 `mcp` 配置。 |
 | Codex | 使用 `Get-McpConfig.ps1 -Format CodexToml` 生成 TOML 配置。 |
 
-配置脚本位于便携包的 `scripts` 目录，需要 PowerShell 7，只向终端输出示例。其他 stdio 客户端可用 `-Format StdioJson` 查看通用进程参数。长时间的画面等待应短于工作台为单次工具调用设置的超时。
+配置脚本位于 `scripts` 目录，兼容 Windows PowerShell 5.1 与 PowerShell 7，会自动查找根目录、`bin/` 或 `target/release/` 下的可执行文件，且只向终端输出示例。其他 stdio 客户端可用 `-Format StdioJson` 查看通用进程参数。长时间的画面等待应短于工作台为单次工具调用设置的超时。
 
 使用 `vnc_connect` 连接后先调用 `vnc_screenshot`。有些工作台为工具名加上服务前缀，或在首次调用时才加载工具。截图也可能出现在会话附件中。打开对应图片，以返回的原生尺寸和裁剪原点定位。每个具名桌面使用独立的 `session_id`，后续操作同时传入当次连接返回的 `connection_id`。CLI 的每次调用各自建立连接。
 
@@ -36,7 +36,7 @@
 | `VNC_ENCODING` | `auto` 协商无损编码。可指定 `raw`、`hextile`、`tight`、`zrle` |
 | `VNC_MAX_SESSIONS`、`VNC_MAX_PENDING` | 4 个桌面，每个会话 16 个未完成调用 |
 | `VNC_IDLE_TIMEOUT` | 空闲 300 秒回收，0 关闭自动回收 |
-| `VNC_PROFILES_FILE` | 可选 TOML 路径。空字符串关闭发现。Windows 默认查找本用户的 `vmware-vnc/profiles.toml` |
+| `VNC_PROFILES_FILE` | 可选 TOML 路径。空字符串关闭发现。Windows 默认查找 `%LOCALAPPDATA%\vmware-vnc\profiles.toml` |
 | `VNC_VMRUN_PATH` | 官方 vmrun 可执行文件的可选路径，仅来宾通道使用 |
 
 ## 可选来宾文本输入
@@ -56,7 +56,7 @@ username_env = "DESKTOP_GUEST_USER"
 password_env = "DESKTOP_GUEST_PASSWORD"
 ```
 
-在 Windows 宿主上也可用 `windows_credential_target` 指定已有的凭据管理器条目，取代用户名和密码环境变量。VMX 加密口令可单独指定 `vm_password_env`。配置公开列表只显示绑定端点、系统和凭据类型。Linux x86_64 来宾可选择 `clipboard_backend = "x11"` 或 `"wayland"`，并按会话设置 `display`、`xauthority` 或 `wayland_display`；来宾需要相应的剪贴板工具。Windows 来宾助手通过系统 Unicode 剪贴板回读。
+在 Windows 宿主上也可用 `windows_credential_target` 指定已有的凭据管理器条目，取代用户名和密码环境变量。VMX 加密口令可单独指定 `vm_password_env`。配置公开列表只显示绑定端点、系统和凭据类型。若 `profiles.toml` 中存在唯一匹配目标 `host` 与 `port` 的条目，未显式传入 `profile` 时也会自动绑定。Linux x86_64 来宾可选择 `clipboard_backend = "x11"` 或 `"wayland"`，并按会话设置 `display`、`xauthority` 或 `wayland_display`；来宾需要相应的剪贴板工具。Windows 来宾助手支持 Unicode 剪贴板粘贴（`--method guest`）、`SendInput` 直接注入 Unicode（`--method guest-unicode`，不占用剪贴板，遇到提权窗口被 UIPI 拦截时改用 `guest`）及前台窗口 IME 状态查询/切换。纯 VNC 连接 Windows 需绕过中文输入法输入 ASCII 时，可使用 `type-keys --entry-mode win-alt`。
 
 ## CLI 示例
 

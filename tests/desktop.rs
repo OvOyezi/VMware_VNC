@@ -773,3 +773,349 @@ async fn cli_screenshot_reuses_initial_handshake_frame_without_a_second_capture(
     assert_eq!(img.dimensions(), (5, 4));
     assert_eq!(img.get_pixel(4, 3).0, [4, 3, 97]);
 }
+
+#[tokio::test]
+async fn direct_typing_coalesces_consecutive_shift_and_releases_before_unshifted_keys() {
+    let s = engine();
+    let peer = Peer::new().await;
+    let id = connect(&s, &peer, "shift").await;
+    let reply = call(
+        &s,
+        "type_keys",
+        ids("shift", &id, json!({"text":"AB cD","delay_ms":10})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply.data["inter_key_gap_ms"], 10);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while peer.events.lock().unwrap().len() < 14 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let keys: Vec<(bool, u32)> = peer
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e[0] == 4)
+        .map(|e| (e[1] != 0, u32::from_be_bytes([e[4], e[5], e[6], e[7]])))
+        .collect();
+    assert_eq!(
+        keys,
+        vec![
+            (true, 0xffe1),
+            (true, b'A' as u32),
+            (false, b'A' as u32),
+            (true, b'B' as u32),
+            (false, b'B' as u32),
+            (false, 0xffe1),
+            (true, 32),
+            (false, 32),
+            (true, b'c' as u32),
+            (false, b'c' as u32),
+            (true, 0xffe1),
+            (true, b'D' as u32),
+            (false, b'D' as u32),
+            (false, 0xffe1),
+        ]
+    );
+    s.shutdown().await.unwrap();
+}
+
+async fn led_peer(initial_num_lock: bool) -> (u16, Arc<Mutex<Vec<(bool, u32)>>>, JoinHandle<()>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let log = events.clone();
+    let task = tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        s.write_all(b"RFB 003.008\n").await.unwrap();
+        s.read_exact(&mut [0; 12]).await.unwrap();
+        s.write_all(&[1, 1]).await.unwrap();
+        s.read_u8().await.unwrap();
+        s.write_u32(0).await.unwrap();
+        s.read_u8().await.unwrap();
+        let mut init = vec![
+            0, 5, 0, 4, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0,
+        ];
+        init.extend([0, 0, 0, 4, b'l', b'e', b'd', b's']);
+        s.write_all(&init).await.unwrap();
+        let mut num_lock = initial_num_lock;
+        let mut pending_led = false;
+        let send_leds = |flag: bool| -> Vec<u8> {
+            let mut p = vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+            p.extend(0x574d5668i32.to_be_bytes());
+            p.extend((if flag { 2u32 } else { 0u32 }).to_be_bytes());
+            p
+        };
+        while let Ok(msg) = s.read_u8().await {
+            match msg {
+                0 => {
+                    s.read_exact(&mut [0; 19]).await.unwrap();
+                }
+                2 => {
+                    s.read_u8().await.unwrap();
+                    let n = s.read_u16().await.unwrap();
+                    s.read_exact(&mut vec![0; n as usize * 4]).await.unwrap();
+                    s.write_all(&send_leds(num_lock)).await.unwrap();
+                }
+                3 => {
+                    let incremental = s.read_u8().await.unwrap() != 0;
+                    let mut coords = [0; 4];
+                    for item in &mut coords {
+                        *item = s.read_u16().await.unwrap();
+                    }
+                    if incremental && pending_led {
+                        pending_led = false;
+                        s.write_all(&send_leds(num_lock)).await.unwrap();
+                    } else if !incremental {
+                        let [_, _, w, h] = coords;
+                        let mut packet = vec![0, 0, 0, 1];
+                        for n in coords {
+                            packet.extend(n.to_be_bytes());
+                        }
+                        packet.extend([0; 4]);
+                        packet.extend(vec![0; usize::from(w) * usize::from(h) * 4]);
+                        s.write_all(&packet).await.unwrap();
+                    }
+                }
+                4 => {
+                    let mut data = [0; 7];
+                    s.read_exact(&mut data).await.unwrap();
+                    let down = data[0] != 0;
+                    let sym = u32::from_be_bytes([data[3], data[4], data[5], data[6]]);
+                    log.lock().unwrap().push((down, sym));
+                    if down && sym == 0xff7f {
+                        num_lock = !num_lock;
+                        pending_led = true;
+                    }
+                }
+                5 => {
+                    s.read_exact(&mut [0; 5]).await.unwrap();
+                }
+                _ => break,
+            }
+        }
+    });
+    (port, events, task)
+}
+
+#[tokio::test]
+async fn win_alt_toggles_and_restores_num_lock_and_rejects_unknown_leds_or_non_ascii() {
+    let s = engine();
+    let plain = Peer::new().await;
+    let plain_id = connect(&s, &plain, "plain").await;
+    let err = call(
+        &s,
+        "type_keys",
+        ids(
+            "plain",
+            &plain_id,
+            json!({"text":"hi","entry_mode":"win-alt"}),
+        ),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(err.to_string().contains("Num Lock"));
+    assert!(plain.events.lock().unwrap().is_empty());
+
+    let ime_err = call(
+        &s,
+        "type_keys",
+        ids(
+            "plain",
+            &plain_id,
+            json!({"text":"hi","ime_mode":"alphanumeric"}),
+        ),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(ime_err.to_string().contains("Windows guest profile"));
+    assert!(plain.events.lock().unwrap().is_empty());
+
+    let (port, events, task) = led_peer(false).await;
+    let id = call(
+        &s,
+        "connect",
+        json!({"host":"127.0.0.1","port":port,"session_id":"win"}),
+    )
+    .await
+    .unwrap()
+    .data["connection_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        call(
+            &s,
+            "type_keys",
+            ids("win", &id, json!({"text":"中文","entry_mode":"win-alt"}))
+        )
+        .await
+        .is_err()
+    );
+    assert!(events.lock().unwrap().is_empty());
+
+    let reply = call(
+        &s,
+        "type_keys",
+        ids("win", &id, json!({"text":"Ah\n","entry_mode":"win-alt"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply.data["entry_mode"], "win-alt");
+    assert_eq!(reply.data["input_method_sensitive"], false);
+    assert_eq!(reply.data["num_lock_toggled"], true);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while events.lock().unwrap().len() < 20 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            (true, 0xff7f),
+            (false, 0xff7f),
+            (true, 0xffe9),
+            (true, 0xffb6),
+            (false, 0xffb6),
+            (true, 0xffb5),
+            (false, 0xffb5),
+            (false, 0xffe9),
+            (true, 0xffe9),
+            (true, 0xffb1),
+            (false, 0xffb1),
+            (true, 0xffb0),
+            (false, 0xffb0),
+            (true, 0xffb4),
+            (false, 0xffb4),
+            (false, 0xffe9),
+            (true, 0xff0d),
+            (false, 0xff0d),
+            (true, 0xff7f),
+            (false, 0xff7f),
+        ]
+    );
+    let second = call(
+        &s,
+        "type_keys",
+        ids("win", &id, json!({"text":"!","entry_mode":"win-alt"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(second.data["num_lock_toggled"], true);
+    assert_eq!(
+        call(&s, "status", json!({"session_id":"win"}))
+            .await
+            .unwrap()
+            .data["keyboard_state"]["leds"]["num_lock"],
+        false
+    );
+    s.shutdown().await.unwrap();
+    task.abort();
+
+    let s = engine();
+    let (port_on, events_on, task_on) = led_peer(true).await;
+    let id_on = call(
+        &s,
+        "connect",
+        json!({"host":"127.0.0.1","port":port_on,"session_id":"win_on"}),
+    )
+    .await
+    .unwrap()
+    .data["connection_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let reply_on = call(
+        &s,
+        "type_keys",
+        ids("win_on", &id_on, json!({"text":"A","entry_mode":"win-alt"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply_on.data["num_lock_toggled"], false);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while events_on.lock().unwrap().len() < 6 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        *events_on.lock().unwrap(),
+        vec![
+            (true, 0xffe9),
+            (true, 0xffb6),
+            (false, 0xffb6),
+            (true, 0xffb5),
+            (false, 0xffb5),
+            (false, 0xffe9),
+        ]
+    );
+    s.shutdown().await.unwrap();
+    task_on.abort();
+}
+
+#[tokio::test]
+async fn connect_auto_binds_unique_matching_profile_and_skips_ambiguous_endpoints() {
+    let dir = tempfile::tempdir().unwrap();
+    let vmx = dir.path().join("win11.vmx");
+    std::fs::write(&vmx, "").unwrap();
+    let peer = Peer::new().await;
+    let unique = dir.path().join("unique.toml");
+    std::fs::write(
+        &unique,
+        format!(
+            "version = 1\n[profiles.win11]\nhost = '127.0.0.1'\nport = {}\nvmx = 'win11.vmx'\nguest_os = 'windows'\nguest_temp_dir = 'C:/Windows/Temp'\nusername_env = 'U'\npassword_env = 'P'\n",
+            peer.port
+        ),
+    )
+    .unwrap();
+    let mut cfg = Config::read().unwrap();
+    cfg.timeout = Duration::from_secs(2);
+    cfg.mode = "refresh".into();
+    cfg.profiles = Some(unique);
+    let service = Service::new(cfg);
+    let connected = call(
+        &service,
+        "connect",
+        json!({"host":"127.0.0.1","port":peer.port,"session_id":"auto"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(connected.data["guest_profile"], "win11");
+    assert_eq!(connected.data["capabilities"]["guest_unicode"], true);
+    assert_eq!(connected.data["capabilities"]["guest_ime"], true);
+    service.shutdown().await.unwrap();
+
+    let ambiguous = dir.path().join("ambiguous.toml");
+    std::fs::write(
+        &ambiguous,
+        format!(
+            "version = 1\n[profiles.a]\nhost = '127.0.0.1'\nport = {0}\nvmx = 'win11.vmx'\nguest_os = 'windows'\nguest_temp_dir = 'C:/Windows/Temp'\nusername_env = 'U'\npassword_env = 'P'\n[profiles.b]\nhost = '127.0.0.1'\nport = {0}\nvmx = 'win11.vmx'\nguest_os = 'windows'\nguest_temp_dir = 'C:/Windows/Temp'\nusername_env = 'U'\npassword_env = 'P'\n",
+            peer.port
+        ),
+    )
+    .unwrap();
+    let mut cfg = Config::read().unwrap();
+    cfg.timeout = Duration::from_secs(2);
+    cfg.mode = "refresh".into();
+    cfg.profiles = Some(ambiguous);
+    let service = Service::new(cfg);
+    let connected = call(
+        &service,
+        "connect",
+        json!({"host":"127.0.0.1","port":peer.port,"session_id":"ambig"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(connected.data["guest_profile"], Value::Null);
+    service.shutdown().await.unwrap();
+}

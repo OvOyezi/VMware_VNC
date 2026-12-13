@@ -13,8 +13,8 @@ description: Connect to VNC desktops, inspect native screenshots, operate keys a
 - 弹窗、列表行或确认按钮可能在决策期间移动。用 `vnc_click_if_matches(x, y, reference_id, region)` 重新采样包含目标点的区域，只有 RGB 逐像素匹配才发送一次点击。选取能辨认按钮或行内容的区域，并避开无关动画。若 `click_sent=false`，可直接用返回的 `frame_id` 查看本次比对画面，再决定下一步。点击后仍需观察应用结果。
 - `vnc_inspect` 的原图、局部放大图和差异图有各自的坐标映射。精确颜色使用 PNG 和返回的 RGB8。差异增强图的颜色仅表示差异。比较时采用同一桌面的相交范围。
 - `vnc_wait_for` 可检查 `changed`、`matches` 或 `stable`。前两种需要参考标识，稳定性检查自行采样。检查 `matched`、`timed_out` 和样本数。画面稳定仍需要结合目标控件判断。
-- 需要文本内容时优先 `vnc_text`。状态中的 `literal_text_transport` 描述可用通道。使用来宾助手时需提供截图中目标输入框的 `focus_x`、`focus_y`。检查 `clipboard_verified`、`clipboard_data_sent`、`paste_sent` 所描述的具体阶段。
-- 需要模拟实际按键时使用 `vnc_type_keys` 或 `vnc_keypress`。先确认键盘布局、输入法和锁定状态。`vnc_inspect(keyboard_fields=[...])` 可返回协议报告的 LED 及供人工或模型辨认的画面。未知字段保留未知。需逐字保留标点、中文或重音时用 `vnc_text` 并核对目标应用。启用拼音的 GTK 控件可能截获 `gtk-hex` 组合键。
+- 需要文本内容时优先 `vnc_text`。状态中的 `literal_text_transport`、`guest_unicode`、`guest_ime` 描述可用通道。若 `profiles.toml` 中存在唯一匹配 `(host, port)` 的配置，连接会自动绑定。Windows 来宾助手支持 `method=guest`（系统剪贴板粘贴，需提供 `focus_x`/`focus_y`，可跨 UAC 提权窗口）和 `method=guest-unicode`（`SendInput` 直接注入 Unicode，不覆盖剪贴板、绕过输入法，未传 `focus_x`/`focus_y` 时 `auto` 会优先选用）。检查 `clipboard_verified`、`unicode_verified`、`clipboard_data_sent`、`paste_sent`、`unicode_sent`。
+- 需要模拟实际按键时使用 `vnc_type_keys` 或 `vnc_keypress`。先确认键盘布局、输入法和锁定状态。纯 VNC 连接 Windows 且无法使用 `vnc_text` 时，对可打印 ASCII、制表符和换行可使用 `entry_mode=win-alt`（通过 `Alt + 小键盘十进制码` 绕过中文输入法，依赖服务端上报的 `Num Lock` 状态）。已绑定 Windows 来宾配置时，`vnc_inspect(keyboard_fields=["ime_mode","character_width"])` 可直接查询前台窗口 IME 状态，`vnc_type_keys(ime_mode="alphanumeric")` 可在键入前切到英文模式并校验结果。需逐字保留标点、中文或重音时用 `vnc_text` 并核对目标应用；中文输入法开启时会截获 `richedit-hex` 的小写十六进制字母与 `gtk-hex` 组合键。
 - 配对释放已按下的按键和鼠标键。超时、取消、掉线或分辨率变化后先检查状态和新截图，再决定下一步输入。只关闭本任务创建的会话。
 
 连接参数、来宾配置及 CLI 示例见 [接入说明](references/setup.md)。

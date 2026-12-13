@@ -652,7 +652,7 @@ impl Shot {
         })
     }
 }
-pub fn keyboard(args: &Value, leds: Option<Value>) -> Result<(Value, bool)> {
+pub fn keyboard(args: &Value, leds: Option<Value>, ime: Option<&Value>) -> Result<(Value, bool)> {
     ensure!(
         args["reference_id"].is_null()
             && args["points"].is_null()
@@ -668,15 +668,35 @@ pub fn keyboard(args: &Value, leds: Option<Value>) -> Result<(Value, bool)> {
         .context("expected keyboard fields")?
     {
         let k = key.as_str().context("invalid keyboard field")?;
-        let value = leds.as_ref().and_then(|report| report.get(k));
-        let source = value.and_then(|_| leds.as_ref().and_then(|r| r.get("source")));
+        let (value, source) = if let Some(v) = leds.as_ref().and_then(|report| report.get(k)) {
+            (
+                Some(v.clone()),
+                leds.as_ref().and_then(|r| r.get("source")).cloned(),
+            )
+        } else if matches!(k, "ime_mode" | "character_width")
+            && let Some(v) = ime
+                .and_then(|report| report.get(k))
+                .filter(|v| !v.is_null())
+        {
+            (
+                Some(v.clone()),
+                Some(Value::String("windows-guest-ime".into())),
+            )
+        } else {
+            (None, None)
+        };
         fields[k] = json!({"value":value,"source":source});
         if value.is_none() && !missing.contains(&k) {
             missing.push(k);
         }
     }
+    let mut kb =
+        json!({"fields":fields,"unresolved_fields":missing,"visual_evidence":{"available":false}});
+    if let Some(report) = ime {
+        kb["guest_ime"] = report.clone();
+    }
     Ok((
-        json!({"keyboard":{"fields":fields,"unresolved_fields":missing,"visual_evidence":{"available":false}},"image_metadata":{}}),
+        json!({"keyboard":kb,"image_metadata":{}}),
         !missing.is_empty(),
     ))
 }

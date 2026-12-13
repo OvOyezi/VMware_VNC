@@ -1,5 +1,12 @@
 # 更新记录
 
+## 1.0.4
+
+- 根治 Windows 中文输入法环境下英文键入变成中文乱码的问题：重构 RFB 组合键与键入时序，为修饰键建立/释放及连续击键补足稳定间隔，并在 `direct` 模式合并连续上档字符的 `Shift_L` 持有以消除反复抖动。
+- `vnc_type_keys`（CLI `type-keys`）新增纯 RFB 协议下的 `entry_mode=win-alt`（`Alt + Numpad`）Windows ASCII 输入法绕过模式，结合 VMware `LED_VM` 主动探针确认并自动开关/恢复 `Num Lock`。
+- 升级 Windows 来宾助手：改为 GUI 子系统避免 `vmrun -interactive` 弹出控制台抢占焦点，新增 `SendInput(KEYEVENTF_UNICODE)` 直接注入通道（`vnc_text` 的 `method=guest-unicode`）及前台窗口 IME 状态查询与切换（`vnc_inspect` 的 `ime_mode`/`character_width` 与 `vnc_type_keys` 的 `ime_mode`）；`profiles.toml` 中存在唯一匹配 `(host, port)` 的条目时连接自动绑定。
+- 精简 MCP 工具集为 25 个（移除冗余的 `vnc_type` 别名，统一使用 `vnc_text` 与 `vnc_type_keys`），并优化配置脚本对 Windows PowerShell 5.1 与 PowerShell 7 的兼容性。
+
 ## 1.0.3
 
 - 显著提升高分辨率桌面的截图、区域对比与细节放大速度，多图检查与像素差异计算改为并行执行，同时保持无损 PNG 输出与原有返回格式。

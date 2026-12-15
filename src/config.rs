@@ -8,6 +8,8 @@ use std::{
 };
 use url::Url;
 
+pub const MAX_DURATION_SECS: f64 = 600.0;
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub timeout: Duration,
@@ -48,8 +50,16 @@ impl Config {
             None => None,
         };
         let c = Self {
-            timeout: seconds(setting("VNC_TIMEOUT", "15").parse()?, 0.001, 60.)?,
-            budget: seconds(setting("VNC_ACTION_TIMEOUT", "20").parse()?, 0.001, 60.)?,
+            timeout: seconds(
+                setting("VNC_TIMEOUT", "15").parse()?,
+                0.001,
+                MAX_DURATION_SECS,
+            )?,
+            budget: seconds(
+                setting("VNC_ACTION_TIMEOUT", "20").parse()?,
+                0.001,
+                MAX_DURATION_SECS,
+            )?,
             idle: seconds(setting("VNC_IDLE_TIMEOUT", "300").parse()?, 0., 86400.)?,
             sessions: setting("VNC_MAX_SESSIONS", "4").parse()?,
             pending: setting("VNC_MAX_PENDING", "16").parse()?,
@@ -72,9 +82,10 @@ impl Config {
         c.validate()?;
         Ok(c)
     }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            (1..=32).contains(&self.sessions) && (1..=256).contains(&self.pending),
+            (1..=64).contains(&self.sessions) && (1..=256).contains(&self.pending),
             "invalid session or queue capacity"
         );
         ensure!(
@@ -135,7 +146,7 @@ impl Endpoint {
             host.is_empty() && port == 0,
             "URL and host/port are mutually exclusive"
         );
-        let parsed = Url::parse(url).map_err(|_| anyhow::anyhow!("invalid endpoint URL"))?;
+        let parsed = Url::parse(url).context("invalid endpoint URL")?;
         ensure!(
             parsed.username().is_empty()
                 && parsed.password().is_none()
@@ -189,6 +200,7 @@ pub struct Profile {
     pub wayland_display: Option<String>,
     pub clipboard_backend: Option<String>,
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProfilesFile {
@@ -277,33 +289,86 @@ impl Profile {
             self.guest_os == "linux" || (backend == "auto" && self.wayland_display.is_none()),
             "Linux clipboard settings require a Linux guest"
         );
-        ensure!(
-            !(backend == "wayland" && self.display.is_some()
-                || backend == "x11" && self.wayland_display.is_some()),
-            "conflicting desktop settings"
-        );
         Ok(())
     }
 }
+
 pub fn profiles(path: Option<&Path>) -> Result<BTreeMap<String, Profile>> {
     let Some(path) = path else {
         return Ok(BTreeMap::new());
     };
     let content = std::fs::read_to_string(path).context("cannot open the profiles file")?;
-    let mut document: ProfilesFile = toml::from_str(content.trim_start_matches('\u{feff}'))
-        .map_err(|_| anyhow::anyhow!("invalid profiles file"))?;
+    let mut document: ProfilesFile =
+        toml::from_str(content.trim_start_matches('\u{feff}')).context("invalid profiles file")?;
     ensure!(document.version == 1, "unsupported profile version");
+    let base = path.parent().unwrap_or(Path::new("."));
     for (name, p) in &mut document.profiles {
         ensure!(valid_name(name), "invalid profile name");
         p.validate()?;
-        let vmx = path.parent().unwrap_or(Path::new(".")).join(&p.vmx);
+        let vmx = base.join(&p.vmx);
         ensure!(
             vmx.extension()
-                .is_some_and(|s| s.eq_ignore_ascii_case("vmx"))
-                && vmx.is_file(),
-            "profile {name} requires an existing VMX file"
+                .is_some_and(|s| s.eq_ignore_ascii_case("vmx")),
+            "profile {name} requires a .vmx path"
         );
         p.vmx = std::path::absolute(vmx)?.to_string_lossy().into_owned();
     }
     Ok(document.profiles)
+}
+
+pub fn resolve_target(
+    cfg: &Config,
+    all_profiles: &BTreeMap<String, Profile>,
+    host: &str,
+    port: u16,
+    url: &str,
+    profile_name: &str,
+) -> Result<(Endpoint, Option<(String, Profile)>)> {
+    let host = host.trim();
+    let url = url.trim();
+    let profile = if profile_name.is_empty() {
+        None
+    } else {
+        ensure!(
+            url.is_empty(),
+            "URL cannot be combined with a guest profile"
+        );
+        let p = all_profiles
+            .get(profile_name)
+            .cloned()
+            .context("unknown guest profile")?;
+        ensure!(
+            (host.is_empty() || host.eq_ignore_ascii_case(&p.host))
+                && (port == 0 || port == p.port),
+            "profile is bound to a different endpoint"
+        );
+        Some((profile_name.to_owned(), p))
+    };
+    let endpoint = if let Some((_, p)) = &profile {
+        Endpoint::parse(&p.host, p.port, "")?
+    } else if !url.is_empty() {
+        Endpoint::parse(host, port, url)?
+    } else if !host.is_empty() || port != 0 {
+        Endpoint::parse(
+            if host.is_empty() { &cfg.host } else { host },
+            if port == 0 { cfg.port } else { port },
+            "",
+        )?
+    } else {
+        Endpoint::parse(&cfg.host, cfg.port, &cfg.url)?
+    };
+    let profile = if profile.is_some() || endpoint.kind != "tcp" || all_profiles.is_empty() {
+        profile
+    } else {
+        let mut matched = all_profiles.iter().filter(|(_, p)| {
+            p.host.eq_ignore_ascii_case(&endpoint.host)
+                && p.port == endpoint.port
+                && Path::new(&p.vmx).is_file()
+        });
+        match (matched.next(), matched.next()) {
+            (Some((k, p)), None) => Some((k.clone(), p.clone())),
+            _ => None,
+        }
+    };
+    Ok((endpoint, profile))
 }

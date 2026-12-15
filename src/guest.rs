@@ -1,17 +1,16 @@
 use crate::config::Profile;
 use anyhow::{Context, Result, ensure};
+use parking_lot::Mutex;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::OnceLock,
     time::Duration,
 };
-use tokio::{process::Command, task::JoinHandle};
-use tokio_util::sync::CancellationToken;
-use zeroize::Zeroizing;
+use tokio::process::Command;
 
-pub fn locate() -> Option<PathBuf> {
-    discovery().1
-}
 pub fn discovery() -> (&'static str, Option<PathBuf>) {
     if let Some(p) = std::env::var_os("VNC_VMRUN_PATH") {
         return ("VNC_VMRUN_PATH", Some(p.into()));
@@ -37,13 +36,13 @@ pub fn discovery() -> (&'static str, Option<PathBuf>) {
     }
     ("unavailable", None)
 }
+
 #[cfg(windows)]
-fn win_credential(target: &str) -> Result<(String, Zeroizing<String>)> {
+fn win_credential(target: &str) -> Result<(String, String)> {
     use std::{ptr, slice};
     use windows_sys::Win32::Security::Credentials::{
         CRED_TYPE_GENERIC, CREDENTIALW, CredFree, CredReadW,
     };
-    use zeroize::Zeroize;
     ensure!(!target.contains('\0'), "invalid credential target");
     let target: Vec<u16> = target.encode_utf16().chain([0]).collect();
     let mut raw: *mut CREDENTIALW = ptr::null_mut();
@@ -55,14 +54,6 @@ fn win_credential(target: &str) -> Result<(String, Zeroizing<String>)> {
     impl Drop for Owner {
         fn drop(&mut self) {
             unsafe {
-                let cred = &*self.0;
-                if !cred.CredentialBlob.is_null() {
-                    slice::from_raw_parts_mut(
-                        cred.CredentialBlob,
-                        cred.CredentialBlobSize as usize,
-                    )
-                    .zeroize();
-                }
                 CredFree(self.0.cast());
             }
         }
@@ -87,55 +78,63 @@ fn win_credential(target: &str) -> Result<(String, Zeroizing<String>)> {
         .chunks_exact(2)
         .rposition(|s| s != [0, 0])
         .map_or(0, |i| (i + 1) * 2);
-    let units = blob[..len]
+    let units: Vec<u16> = blob[..len]
         .chunks_exact(2)
-        .map(|s| u16::from_le_bytes([s[0], s[1]]));
-    let mut pass = Zeroizing::new(String::with_capacity(units.len() * 3));
-    for unit in char::decode_utf16(units) {
-        let c = unit.map_err(|_| anyhow::anyhow!("invalid credential text"))?;
-        ensure!(c != '\0', "invalid credential fields");
-        pass.push(c);
-    }
-    ensure!(!username.is_empty(), "invalid credential fields");
+        .map(|s| u16::from_le_bytes([s[0], s[1]]))
+        .collect();
+    let pass = String::from_utf16(&units).context("invalid credential text")?;
+    ensure!(
+        !username.is_empty() && !pass.contains('\0'),
+        "invalid credential fields"
+    );
     Ok((username, pass))
 }
+
 #[cfg(not(windows))]
-fn win_credential(_: &str) -> Result<(String, Zeroizing<String>)> {
+fn win_credential(_: &str) -> Result<(String, String)> {
     anyhow::bail!("Windows credentials require a Windows host")
 }
+
 fn env_value(name: Option<&str>) -> Result<String> {
     name.and_then(|k| std::env::var(k).ok())
         .context("a configured credential is unavailable")
 }
+
 struct Guest {
     binary: PathBuf,
     vmx: String,
     account: String,
-    password: Zeroizing<String>,
-    vm_password: Option<Zeroizing<String>>,
+    password: String,
+    vm_password: Option<String>,
 }
+
 impl Guest {
     fn new(p: &Profile) -> Result<Self> {
+        ensure!(
+            Path::new(&p.vmx).is_file(),
+            "profile VMX file not found: {}",
+            p.vmx
+        );
         let (account, password) = if let Some(key) = &p.windows_credential_target {
             win_credential(key)?
         } else {
             (
                 env_value(p.username_env.as_deref())?,
-                Zeroizing::new(env_value(p.password_env.as_deref())?),
+                env_value(p.password_env.as_deref())?,
             )
         };
         ensure!(!account.is_empty(), "guest user name is empty");
         let vm_password = p
             .vm_password_env
             .as_ref()
-            .map(|v| env_value(Some(v)).map(Zeroizing::new))
+            .map(|v| env_value(Some(v)))
             .transpose()?;
         Ok(Self {
             binary: p
                 .vmrun
                 .as_ref()
                 .map(PathBuf::from)
-                .or_else(locate)
+                .or_else(|| discovery().1)
                 .filter(|p| p.is_file())
                 .context("official vmrun executable was not found")?,
             vmx: if cfg!(windows) {
@@ -149,7 +148,8 @@ impl Guest {
         })
     }
 }
-trait Vmrun: Send + Sync + 'static {
+
+trait Vmrun: Send + Sync {
     fn call(&self, op: &str, args: &[&str]) -> impl Future<Output = Result<()>> + Send;
 }
 
@@ -168,20 +168,19 @@ impl Vmrun for Guest {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
-        drop(cmd);
         let result = tokio::time::timeout(Duration::from_secs(25), child.wait_with_output())
             .await
             .context("guest operation timed out")??;
-        let stdout = Zeroizing::new(result.stdout);
-        let stderr = Zeroizing::new(result.stderr);
         if !result.status.success() {
-            let mut detail = Zeroizing::new(
-                String::from_utf8_lossy(if stderr.is_empty() { &stdout } else { &stderr })
-                    .into_owned(),
-            );
+            let raw = if result.stderr.is_empty() {
+                &result.stdout
+            } else {
+                &result.stderr
+            };
+            let mut detail = String::from_utf8_lossy(raw).into_owned();
             for secret in std::iter::once(&self.password).chain(&self.vm_password) {
                 if !secret.is_empty() {
-                    detail = Zeroizing::new(detail.replace(secret.as_str(), "[redacted]"));
+                    detail = detail.replace(secret.as_str(), "[redacted]");
                 }
             }
             anyhow::bail!(
@@ -193,32 +192,25 @@ impl Vmrun for Guest {
         Ok(())
     }
 }
-#[derive(Default)]
-pub struct Preparation {
-    worker: Option<JoinHandle<Result<Prepared>>>,
-}
 
-struct Prepared {
-    operation: Result<Value>,
-    cleanup: Result<()>,
-}
-
-enum GuestAction {
-    Clipboard(String),
-    Unicode(String),
+enum GuestAction<'a> {
+    Clipboard(&'a str),
+    Unicode(&'a str),
     ImeQuery,
-    ImeSet(String),
+    ImeSet(&'a str),
 }
 
-impl Preparation {
+#[derive(Default)]
+pub struct Helper {
+    deployed: Option<(String, String)>,
+}
+
+impl Helper {
     pub async fn prepare(&mut self, profile: &Profile, text: &str) -> Result<Value> {
-        self.start(
-            Guest::new(profile)?,
-            helper(&profile.guest_os)?,
-            profile.clone(),
-            GuestAction::Clipboard(text.to_owned()),
-        )
-        .await
+        let guest = Guest::new(profile)?;
+        let (bin, tag) = helper_binary(&profile.guest_os)?;
+        self.run(&guest, &bin, &tag, profile, GuestAction::Clipboard(text))
+            .await
     }
 
     pub async fn inject_unicode(&mut self, profile: &Profile, text: &str) -> Result<Value> {
@@ -226,13 +218,10 @@ impl Preparation {
             profile.guest_os == "windows",
             "guest Unicode injection requires a Windows guest profile"
         );
-        self.start(
-            Guest::new(profile)?,
-            helper(&profile.guest_os)?,
-            profile.clone(),
-            GuestAction::Unicode(text.to_owned()),
-        )
-        .await
+        let guest = Guest::new(profile)?;
+        let (bin, tag) = helper_binary(&profile.guest_os)?;
+        self.run(&guest, &bin, &tag, profile, GuestAction::Unicode(text))
+            .await
     }
 
     pub async fn query_ime(&mut self, profile: &Profile) -> Result<Value> {
@@ -240,13 +229,10 @@ impl Preparation {
             profile.guest_os == "windows",
             "guest IME inspection requires a Windows guest profile"
         );
-        self.start(
-            Guest::new(profile)?,
-            helper(&profile.guest_os)?,
-            profile.clone(),
-            GuestAction::ImeQuery,
-        )
-        .await
+        let guest = Guest::new(profile)?;
+        let (bin, tag) = helper_binary(&profile.guest_os)?;
+        self.run(&guest, &bin, &tag, profile, GuestAction::ImeQuery)
+            .await
     }
 
     pub async fn set_ime(&mut self, profile: &Profile, mode: &str) -> Result<Value> {
@@ -258,54 +244,177 @@ impl Preparation {
             matches!(mode, "alphanumeric" | "native"),
             "unsupported IME mode"
         );
-        self.start(
-            Guest::new(profile)?,
-            helper(&profile.guest_os)?,
-            profile.clone(),
-            GuestAction::ImeSet(mode.to_owned()),
-        )
-        .await
+        let guest = Guest::new(profile)?;
+        let (bin, tag) = helper_binary(&profile.guest_os)?;
+        self.run(&guest, &bin, &tag, profile, GuestAction::ImeSet(mode))
+            .await
     }
 
-    async fn start(
+    async fn run(
         &mut self,
-        guest: impl Vmrun,
-        bin: PathBuf,
-        profile: Profile,
-        action: GuestAction,
+        guest: &impl Vmrun,
+        bin: &Path,
+        tag: &str,
+        p: &Profile,
+        action: GuestAction<'_>,
     ) -> Result<Value> {
-        ensure!(
-            self.worker.is_none(),
-            "guest preparation is already in progress"
-        );
-        let cancel = CancellationToken::new();
-        let guard = cancel.clone().drop_guard();
-        let task = self.worker.insert(tokio::spawn(async move {
-            stage(guest, &bin, &profile, action, cancel).await
-        }));
-        let done = task.await;
-        self.worker.take();
-        drop(guard);
-        let Prepared { operation, cleanup } = done.context("guest preparation stopped")??;
-        match (operation, cleanup) {
-            (Err(error), Err(cleanup)) => Err(error.context(format!("{cleanup:#}"))),
-            (operation, Ok(())) => operation,
-            (_, Err(cleanup)) => Err(cleanup),
-        }
-    }
+        let windows = p.guest_os == "windows";
+        let temp = if windows {
+            p.guest_temp_dir.replace('/', "\\")
+        } else {
+            p.guest_temp_dir.clone()
+        };
+        let sep = if windows { '\\' } else { '/' };
+        let parent = temp.trim_end_matches(['/', '\\']);
+        let remote_bin = if windows {
+            format!("{parent}{sep}vmware-vnc-helper-{tag}.exe")
+        } else {
+            format!("{parent}{sep}vmware-vnc-helper-{tag}")
+        };
 
-    pub async fn finish(&mut self) -> Result<()> {
-        if let Some(task) = &mut self.worker {
-            let done = task.await;
-            self.worker.take();
-            if let Ok(prepared) = done.context("guest preparation stopped")? {
-                prepared.cleanup?;
+        let cache_key = (p.vmx.clone(), remote_bin.clone());
+        if self.deployed.as_ref() != Some(&cache_key) {
+            let exists = guest
+                .call("fileExistsInGuest", &[&remote_bin])
+                .await
+                .is_ok();
+            if !exists {
+                guest
+                    .call("copyFileFromHostToGuest", &[path_string(bin)?, &remote_bin])
+                    .await?;
+                if !windows {
+                    guest
+                        .call("runProgramInGuest", &["/bin/chmod", "700", &remote_bin])
+                        .await?;
+                }
+            }
+            self.deployed = Some(cache_key);
+        }
+
+        let private = tempfile::tempdir()?;
+        let local_req = private.path().join("request.json");
+        let local_rep = private.path().join("reply.json");
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let request = match action {
+            GuestAction::Clipboard(text) => {
+                ensure!(!text.contains('\0'), "literal text cannot contain NUL");
+                let lf = text.replace("\r\n", "\n").replace('\r', "\n");
+                let normalized = if windows {
+                    lf.replace('\n', "\r\n")
+                } else {
+                    lf
+                };
+                json!({
+                    "action": "clipboard",
+                    "text": normalized,
+                    "token": token,
+                    "clipboard_backend": p.clipboard_backend,
+                    "display": p.display,
+                    "xauthority": p.xauthority,
+                    "wayland_display": p.wayland_display
+                })
+            }
+            GuestAction::Unicode(text) => {
+                ensure!(!text.contains('\0'), "literal text cannot contain NUL");
+                let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                json!({
+                    "action": "unicode",
+                    "text": normalized,
+                    "token": token
+                })
+            }
+            GuestAction::ImeQuery => json!({"action": "ime_query", "token": token}),
+            GuestAction::ImeSet(mode) => {
+                json!({"action": "ime_set", "mode": mode, "token": token})
+            }
+        };
+        std::fs::write(&local_req, serde_json::to_vec(&request)?)?;
+
+        let remote_req = format!("{parent}{sep}vnc-req-{token}.json");
+        let remote_rep = format!("{parent}{sep}vnc-rep-{token}.json");
+
+        let mut request_removed = false;
+        let outcome = async {
+            guest
+                .call(
+                    "copyFileFromHostToGuest",
+                    &[path_string(&local_req)?, &remote_req],
+                )
+                .await?;
+            let mut args = Vec::with_capacity(4);
+            if windows {
+                args.push("-interactive");
+            }
+            args.extend([remote_bin.as_str(), &remote_req, &remote_rep]);
+            if let Err(err) = guest.call("runProgramInGuest", &args).await {
+                // Invalidate cached deployment in case the helper was removed in the guest.
+                self.deployed = None;
+                return Err(err);
+            }
+            guest
+                .call(
+                    "copyFileFromGuestToHost",
+                    &[&remote_rep, path_string(&local_rep)?],
+                )
+                .await?;
+            ensure!(
+                std::fs::metadata(&local_rep)?.len() < 1_048_576,
+                "guest result exceeds size limit"
+            );
+            let report: Value = serde_json::from_slice(&std::fs::read(&local_rep)?)?;
+            request_removed = report["request_removed"] == true;
+            ensure!(
+                report["token"] == token && report["verified"] == true,
+                "{}",
+                report["error"]
+                    .as_str()
+                    .unwrap_or("guest helper did not verify the operation")
+            );
+            match action {
+                GuestAction::Clipboard(_) => {
+                    let mut receipt = json!({
+                        "clipboard_verified": true,
+                        "guest_os": p.guest_os
+                    });
+                    if !windows {
+                        receipt["clipboard_backend"] = report["backend"].clone();
+                    }
+                    Ok(receipt)
+                }
+                GuestAction::Unicode(_) => {
+                    ensure!(
+                        report["blocked"] != true,
+                        "SendInput was blocked by the guest desktop (possible UIPI elevation mismatch); use method=guest for clipboard paste"
+                    );
+                    Ok(json!({
+                        "unicode_verified": true,
+                        "events_sent": report["events_sent"],
+                        "guest_os": p.guest_os
+                    }))
+                }
+                GuestAction::ImeQuery | GuestAction::ImeSet(_) => {
+                    let mut receipt = report;
+                    if let Some(obj) = receipt.as_object_mut() {
+                        obj.remove("token");
+                        obj.remove("verified");
+                        obj.remove("request_removed");
+                        obj.insert("guest_os".into(), p.guest_os.clone().into());
+                    }
+                    Ok(receipt)
+                }
             }
         }
-        Ok(())
+        .await;
+
+        if !request_removed {
+            let _ = guest.call("deleteFileInGuest", &[&remote_req]).await;
+        }
+        let _ = guest.call("deleteFileInGuest", &[&remote_rep]).await;
+        outcome
     }
 }
-fn helper(os: &str) -> Result<PathBuf> {
+
+fn helper_binary(os: &str) -> Result<(PathBuf, String)> {
     let bin = std::env::current_exe()?;
     let directory = bin.parent().context("missing executable directory")?;
     let name = if os == "windows" {
@@ -313,197 +422,37 @@ fn helper(os: &str) -> Result<PathBuf> {
     } else {
         "vmware-vnc-guest-linux-x86_64"
     };
-    [directory.join("helpers").join(name), directory.join(name)]
+    let path = [directory.join("helpers").join(name), directory.join(name)]
         .into_iter()
         .find(|p| p.is_file())
-        .context("guest helper is missing from this installation")
+        .context("guest helper is missing from this installation")?;
+    static TAGS: OnceLock<Mutex<BTreeMap<PathBuf, String>>> = OnceLock::new();
+    let cache = TAGS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Some(tag) = cache.lock().get(&path).cloned() {
+        return Ok((path, tag));
+    }
+    let bytes = std::fs::read(&path)?;
+    let full = format!("{:x}", Sha256::digest(&bytes));
+    let tag = full[..12].to_owned();
+    cache.lock().insert(path.clone(), tag.clone());
+    Ok((path, tag))
 }
+
 pub fn public(name: &str, p: &Profile) -> Value {
-    json!({"profile":name,"host":p.host,"port":p.port,"guest_os":p.guest_os,"text_transport":"official_vmrun","credentials":if p.windows_credential_target.is_some(){"windows_credential_manager"}else{"environment_variables"}})
+    json!({
+        "profile": name,
+        "host": p.host,
+        "port": p.port,
+        "guest_os": p.guest_os,
+        "text_transport": "official_vmrun",
+        "credentials": if p.windows_credential_target.is_some() {
+            "windows_credential_manager"
+        } else {
+            "environment_variables"
+        }
+    })
 }
-async fn stage(
-    guest: impl Vmrun,
-    bin: &Path,
-    p: &Profile,
-    action: GuestAction,
-    cancel: CancellationToken,
-) -> Result<Prepared> {
-    use sha2::{Digest, Sha256};
-    let private = tempfile::tempdir()?;
-    let input = private.path().join("request.json");
-    let result = private.path().join("reply.json");
-    let token = uuid::Uuid::new_v4().simple().to_string();
-    let (request, expected_hash) = match &action {
-        GuestAction::Clipboard(text) => {
-            ensure!(!text.contains('\0'), "literal text cannot contain NUL");
-            let lf = text.replace("\r\n", "\n").replace('\r', "\n");
-            let normalized = if p.guest_os == "windows" {
-                lf.replace('\n', "\r\n")
-            } else {
-                lf
-            };
-            let hash = format!("{:x}", Sha256::digest(normalized.as_bytes()));
-            let req = json!({
-                "action": "clipboard",
-                "text": normalized,
-                "token": token,
-                "clipboard_backend": p.clipboard_backend,
-                "display": p.display,
-                "xauthority": p.xauthority,
-                "wayland_display": p.wayland_display
-            });
-            (req, Some(hash))
-        }
-        GuestAction::Unicode(text) => {
-            ensure!(!text.contains('\0'), "literal text cannot contain NUL");
-            let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-            let hash = format!("{:x}", Sha256::digest(normalized.as_bytes()));
-            let req = json!({
-                "action": "unicode",
-                "text": normalized,
-                "token": token
-            });
-            (req, Some(hash))
-        }
-        GuestAction::ImeQuery => (json!({"action": "ime_query", "token": token}), None),
-        GuestAction::ImeSet(mode) => (
-            json!({"action": "ime_set", "mode": mode, "token": token}),
-            None,
-        ),
-    };
-    std::fs::write(&input, serde_json::to_vec(&request)?)?;
-    let windows = p.guest_os == "windows";
-    let temp = if windows {
-        p.guest_temp_dir.replace('/', "\\")
-    } else {
-        p.guest_temp_dir.clone()
-    };
-    let separator = if windows { '\\' } else { '/' };
-    let parent = temp.trim_end_matches(['/', '\\']);
-    let directory = format!("{parent}{separator}vnc-{token}");
-    let binary = format!(
-        "{directory}{separator}{}",
-        if windows { "helper.exe" } else { "helper.bin" }
-    );
-    let remote_input = format!("{directory}{separator}request.json");
-    let remote_result = format!("{directory}{separator}reply.json");
-    let check = || -> Result<()> {
-        ensure!(!cancel.is_cancelled(), "guest preparation cancelled");
-        Ok(())
-    };
-    check()?;
-    let created = if windows {
-        guest.call("createDirectoryInGuest", &[&directory]).await
-    } else {
-        guest
-            .call(
-                "runProgramInGuest",
-                &["/bin/mkdir", "-m", "700", "--", &directory],
-            )
-            .await
-    };
-    if let Err(error) = created {
-        return Ok(Prepared {
-            operation: Err(error),
-            cleanup: Err(anyhow::anyhow!(
-                "guest staging directory creation was unconfirmed ({directory}); no helper or text was uploaded"
-            )),
-        });
-    }
-    let operation = async {
-        for (src, dest) in [(bin, binary.as_str()), (input.as_path(), &remote_input)] {
-            check()?;
-            guest
-                .call("copyFileFromHostToGuest", &[path_string(src)?, dest])
-                .await?;
-        }
-        if !windows {
-            check()?;
-            guest
-                .call("runProgramInGuest", &["/bin/chmod", "700", &binary])
-                .await?;
-        }
-        let mut args = Vec::new();
-        if windows {
-            args.push("-interactive");
-        }
-        args.extend([binary.as_str(), &remote_input, &remote_result]);
-        check()?;
-        guest.call("runProgramInGuest", &args).await?;
-        check()?;
-        guest
-            .call(
-                "copyFileFromGuestToHost",
-                &[&remote_result, path_string(&result)?],
-            )
-            .await?;
-        ensure!(
-            std::fs::metadata(&result)?.len() < 1_048_576,
-            "guest result exceeds size limit"
-        );
-        let report: Value = serde_json::from_slice(&std::fs::read(&result)?)?;
-        ensure!(
-            report["token"] == token && report["verified"] == true,
-            "{}",
-            report["error"]
-                .as_str()
-                .unwrap_or("guest helper did not verify the operation")
-        );
-        match (&action, expected_hash) {
-            (GuestAction::Clipboard(_), Some(expected)) => {
-                ensure!(
-                    report["sha256"] == expected,
-                    "guest readback digest differs from the request"
-                );
-                let mut receipt = json!({
-                    "clipboard_verified": true,
-                    "clipboard_sha256": expected,
-                    "guest_os": p.guest_os,
-                    "temporary_files_removed": true
-                });
-                if !windows {
-                    receipt["clipboard_backend"] = report["backend"].clone();
-                }
-                Ok(receipt)
-            }
-            (GuestAction::Unicode(_), Some(expected)) => {
-                ensure!(
-                    report["blocked"] != true,
-                    "SendInput was blocked by the guest desktop (possible UIPI elevation mismatch); use method=guest for clipboard paste"
-                );
-                ensure!(
-                    report["sha256"] == expected,
-                    "guest Unicode digest differs from the request"
-                );
-                Ok(json!({
-                    "unicode_verified": true,
-                    "unicode_sha256": expected,
-                    "events_sent": report["events_sent"],
-                    "guest_os": p.guest_os,
-                    "temporary_files_removed": true
-                }))
-            }
-            (GuestAction::ImeQuery | GuestAction::ImeSet(_), None) => {
-                let mut receipt = report;
-                if let Some(obj) = receipt.as_object_mut() {
-                    obj.remove("token");
-                    obj.remove("verified");
-                    obj.insert("guest_os".into(), p.guest_os.clone().into());
-                    obj.insert("temporary_files_removed".into(), true.into());
-                }
-                Ok(receipt)
-            }
-            _ => unreachable!(),
-        }
-    }
-    .await;
-    let mut cleanup = guest.call("deleteDirectoryInGuest", &[&directory]).await;
-    if cleanup.is_err() {
-        cleanup = guest.call("deleteDirectoryInGuest", &[&directory]).await;
-    }
-    let cleanup = cleanup.with_context(|| format!("guest staging cleanup incomplete: {directory}"));
-    Ok(Prepared { operation, cleanup })
-}
+
 fn path_string(path: &Path) -> Result<&str> {
     path.to_str().context("local path requires Unicode")
 }
@@ -511,133 +460,30 @@ fn path_string(path: &Path) -> Result<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
-    use tokio::sync::Notify;
-
-    struct Controlled {
-        block: &'static str,
-        entered: Notify,
-        resume: Notify,
-        fail_cleanup: bool,
-        calls: Mutex<Vec<String>>,
-    }
-    impl Vmrun for Arc<Controlled> {
-        async fn call(&self, op: &str, args: &[&str]) -> Result<()> {
-            let step = match op {
-                "copyFileFromHostToGuest" if args[1].ends_with("request.json") => "copy request",
-                "copyFileFromHostToGuest" => "copy helper",
-                other => other,
-            };
-            self.calls.lock().unwrap().push(step.into());
-            if step == self.block {
-                self.entered.notify_one();
-                self.resume.notified().await;
-            }
-            if step == "runProgramInGuest" {
-                anyhow::bail!("helper failed");
-            }
-            if step == "createDirectoryInGuest" && self.block == step {
-                anyhow::bail!("creation was not acknowledged");
-            }
-            if step == "deleteDirectoryInGuest" && self.fail_cleanup {
-                anyhow::bail!("delete failed");
-            }
-            Ok(())
-        }
-    }
-    async fn exercise(block: &'static str, fail_cleanup: bool) -> (Vec<String>, Result<()>) {
-        let guest = Arc::new(Controlled {
-            block,
-            fail_cleanup,
-            entered: Notify::new(),
-            resume: Notify::new(),
-            calls: Mutex::new(Vec::new()),
-        });
-        let profile = toml::from_str(
-            "host='127.0.0.1'\nport=5900\nvmx='fixture.vmx'\nguest_os='windows'\nguest_temp_dir='C:/fixture'",
-        ).unwrap();
-        let mut preparation = Preparation::default();
-        let operation = preparation.start(
-            guest.clone(),
-            "helper".into(),
-            profile,
-            GuestAction::Clipboard("sample".into()),
-        );
-        let mut operation = Box::pin(operation);
-        tokio::select! {
-            _ = guest.entered.notified() => {}
-            _ = &mut operation => panic!("worker did not stop at the requested stage"),
-        }
-        drop(operation);
-        guest.resume.notify_one();
-        let cleanup = preparation.finish().await;
-        let calls = guest.calls.lock().unwrap().clone();
-        (calls, cleanup)
-    }
-
-    #[tokio::test]
-    async fn unconfirmed_directory_creation_never_copies_or_deletes() {
-        let (calls, cleanup) = exercise("createDirectoryInGuest", false).await;
-        assert_eq!(calls, ["createDirectoryInGuest"]);
-        assert!(
-            cleanup
-                .unwrap_err()
-                .to_string()
-                .contains("no helper or text was uploaded")
-        );
-    }
-
-    #[tokio::test]
-    async fn cancel_during_copy_joins_the_copy_and_only_removes_the_staging_directory() {
-        let (calls, cleanup) = exercise("copy request", false).await;
-        cleanup.unwrap();
-        assert_eq!(
-            calls,
-            [
-                "createDirectoryInGuest",
-                "copy helper",
-                "copy request",
-                "deleteDirectoryInGuest"
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn cancel_during_cleanup_joins_the_original_cleanup() {
-        let (calls, cleanup) = exercise("deleteDirectoryInGuest", false).await;
-        cleanup.unwrap();
-        assert_eq!(calls.last().unwrap(), "deleteDirectoryInGuest");
-        assert!(!calls.iter().any(|c| c == "copyFileFromGuestToHost"));
-    }
-
-    #[tokio::test]
-    async fn cancelling_does_not_hide_a_persistent_cleanup_failure() {
-        let (calls, cleanup) = exercise("copy request", true).await;
-        assert!(
-            cleanup
-                .unwrap_err()
-                .to_string()
-                .contains("cleanup incomplete")
-        );
-        assert_eq!(
-            calls
-                .iter()
-                .filter(|c| *c == "deleteDirectoryInGuest")
-                .count(),
-            2
-        );
-    }
+    use std::sync::{Arc, Mutex as StdMutex};
 
     struct ReplyGuest {
-        reply: Mutex<Option<Value>>,
-        request: Mutex<Option<Value>>,
+        helper_exists: StdMutex<bool>,
+        reply: StdMutex<Option<Value>>,
+        request: StdMutex<Option<Value>>,
+        calls: StdMutex<Vec<String>>,
     }
+
     impl Vmrun for Arc<ReplyGuest> {
         async fn call(&self, op: &str, args: &[&str]) -> Result<()> {
+            self.calls.lock().unwrap().push(op.to_owned());
             match op {
-                "copyFileFromHostToGuest" if args[1].ends_with("request.json") => {
+                "fileExistsInGuest" => {
+                    if !*self.helper_exists.lock().unwrap() {
+                        anyhow::bail!("missing");
+                    }
+                }
+                "copyFileFromHostToGuest" if args[1].ends_with(".json") => {
                     let req: Value = serde_json::from_slice(&std::fs::read(args[0])?)?;
                     *self.request.lock().unwrap() = Some(req);
+                }
+                "copyFileFromHostToGuest" => {
+                    *self.helper_exists.lock().unwrap() = true;
                 }
                 "copyFileFromGuestToHost" => {
                     let req = self.request.lock().unwrap().clone().unwrap();
@@ -652,53 +498,69 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unicode_uipi_block_surfaces_explicit_error_and_ime_reports_state() {
+    async fn helper_deploys_once_per_session_and_surfaces_uipi_and_ime_state() {
         let profile: Profile = toml::from_str(
             "host='127.0.0.1'\nport=5900\nvmx='fixture.vmx'\nguest_os='windows'\nguest_temp_dir='C:/fixture'\nusername_env='U'\npassword_env='P'",
         )
         .unwrap();
-        let blocked_guest = Arc::new(ReplyGuest {
-            reply: Mutex::new(Some(json!({
+        let guest = Arc::new(ReplyGuest {
+            helper_exists: StdMutex::new(false),
+            reply: StdMutex::new(Some(json!({
                 "verified": true,
                 "blocked": true,
-                "events_sent": 0,
-                "sha256": "unused"
+                "events_sent": 0
             }))),
-            request: Mutex::new(None),
+            request: StdMutex::new(None),
+            calls: StdMutex::new(Vec::new()),
         });
-        let mut prep = Preparation::default();
-        let err = prep
-            .start(
-                blocked_guest,
-                "helper".into(),
-                profile.clone(),
-                GuestAction::Unicode("abc".into()),
+        let mut helper = Helper::default();
+        let err = helper
+            .run(
+                &guest,
+                Path::new("helper.exe"),
+                "abc123",
+                &profile,
+                GuestAction::Unicode("abc"),
             )
             .await
             .unwrap_err();
         assert!(err.to_string().contains("UIPI"));
 
-        let ime_guest = Arc::new(ReplyGuest {
-            reply: Mutex::new(Some(json!({
-                "verified": true,
-                "backend": "windows-ime",
-                "ime_mode": "alphanumeric",
-                "character_width": "half",
-                "applied": true
-            }))),
-            request: Mutex::new(None),
-        });
-        let report = prep
-            .start(
-                ime_guest,
-                "helper".into(),
-                profile,
-                GuestAction::ImeSet("alphanumeric".into()),
+        *guest.reply.lock().unwrap() = Some(json!({
+            "verified": true,
+            "backend": "windows-ime",
+            "ime_mode": "alphanumeric",
+            "character_width": "half",
+            "applied": true
+        }));
+        let report = helper
+            .run(
+                &guest,
+                Path::new("helper.exe"),
+                "abc123",
+                &profile,
+                GuestAction::ImeSet("alphanumeric"),
             )
             .await
             .unwrap();
         assert_eq!(report["ime_mode"], "alphanumeric");
         assert_eq!(report["applied"], true);
-        assert_eq!(report["temporary_files_removed"], true);
+
+        let calls = guest.calls.lock().unwrap();
+        // First call uploaded helper + request; second call only uploaded request (no fileExistsInGuest or helper copy).
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| c.as_str() == "fileExistsInGuest")
+                .count(),
+            1
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| c.as_str() == "copyFileFromHostToGuest")
+                .count(),
+            3
+        );
     }
 }

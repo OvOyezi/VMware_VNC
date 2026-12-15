@@ -159,7 +159,6 @@ checksum = "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
 dependencies = [
  "crypto-common 0.1.7",
  "inout",
- "zeroize",
 ]
 
 [[package]]
@@ -1650,7 +1649,6 @@ dependencies = [
  "url",
  "uuid",
  "windows-sys",
- "zeroize",
 ]
 
 [[package]]
@@ -1660,7 +1658,6 @@ dependencies = [
  "anyhow",
  "libc",
  "serde_json",
- "sha2 0.10.9",
  "windows-sys",
 ]
 
@@ -1784,12 +1781,6 @@ dependencies = [
  "syn 3.0.10",
  "synstructure",
 ]
-
-[[package]]
-name = "zeroize"
-version = "1.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 
 [[package]]
 name = "zerotrie"

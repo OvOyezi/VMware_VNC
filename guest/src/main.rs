@@ -3,7 +3,6 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
 #[cfg(unix)]
@@ -21,19 +20,14 @@ fn execute(request: &Value) -> Result<Value> {
             let backend = windows::prepare(text)?;
             #[cfg(unix)]
             let backend = desktop::prepare(text, request)?;
-            Ok(json!({
-                "backend": backend,
-                "sha256": format!("{:x}", Sha256::digest(text.as_bytes()))
-            }))
+            Ok(json!({ "backend": backend }))
         }
         "unicode" => {
             let text = request["text"].as_str().context("plain text is required")?;
             ensure!(!text.contains('\0'), "text contains NUL");
             #[cfg(windows)]
             {
-                let mut data = windows::inject_unicode(text)?;
-                data["sha256"] = format!("{:x}", Sha256::digest(text.as_bytes())).into();
-                Ok(data)
+                windows::inject_unicode(text)
             }
             #[cfg(unix)]
             {
@@ -75,17 +69,27 @@ fn run() -> Result<()> {
         "request exceeds limit"
     );
     let request: Value = serde_json::from_slice(&std::fs::read(&paths[0])?)?;
+    let request_removed = std::fs::remove_file(&paths[0]).is_ok();
     let result = execute(&request);
     let reply = match &result {
         Ok(data) => {
-            let mut body = json!({"token": request["token"], "verified": true});
+            let mut body = json!({
+                "token": request["token"],
+                "verified": true,
+                "request_removed": request_removed
+            });
             if let Some(fields) = data.as_object() {
                 body.as_object_mut().unwrap().extend(fields.clone());
             }
             body
         }
         Err(error) => {
-            json!({"token": request["token"], "verified": false, "error": format!("{error:#}")})
+            json!({
+                "token": request["token"],
+                "verified": false,
+                "request_removed": request_removed,
+                "error": format!("{error:#}")
+            })
         }
     };
     std::fs::write(&paths[1], serde_json::to_vec(&reply)?)?;

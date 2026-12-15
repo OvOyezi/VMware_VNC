@@ -6,7 +6,9 @@ struct TestLink {
     state: State,
     updates: watch::Receiver<()>,
     reader: JoinHandle<()>,
+    _writer: JoinHandle<()>,
 }
+
 impl TestLink {
     fn new(budget: Duration) -> Self {
         let (app, peer) = duplex(8);
@@ -14,24 +16,31 @@ impl TestLink {
         let surface = Surface::new(1, 1).unwrap();
         let (connection, updates) = ConnectionState::new(surface.bounds());
         let state = connection.live.clone();
+        let events = connection.events.clone();
         let layout =
             crate::pixel::Layout::parse(&[32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0])
                 .unwrap();
-        let reader = tokio::spawn(connection.run(
-            read,
-            Arc::new(AsyncMutex::new(write)),
-            surface,
-            layout,
-            None,
+        let (writer_tx, writer_rx) = mpsc::channel(MAX_PENDING_REPLIES);
+        let (failed_tx, failed_rx) = watch::channel(None);
+        let writer = tokio::spawn(run_writer(
+            write,
+            writer_rx,
+            state.clone(),
+            events,
             budget,
+            failed_tx,
         ));
+        let reader =
+            tokio::spawn(connection.run(read, writer_tx, failed_rx, surface, layout, None));
         Self {
             peer,
             state,
             updates,
             reader,
+            _writer: writer,
         }
     }
+
     async fn until(&mut self, predicate: impl Fn(&Live) -> bool) {
         timeout(Duration::from_secs(2), async {
             while !predicate(&self.state.lock()) {
@@ -136,28 +145,36 @@ async fn incremental_fence_capture_reuses_unchanged_frame_and_applies_dirty_rect
     let surface = Surface::new(2, 1).unwrap();
     let (connection, updates) = ConnectionState::new(surface.bounds());
     let state = connection.live.clone();
-    let writer = Arc::new(AsyncMutex::new(write));
-    let weak_writer = Arc::downgrade(&writer);
+    let events = connection.events.clone();
     let layout = crate::pixel::Layout::default();
+    let (writer_tx, writer_rx) = mpsc::channel(MAX_PENDING_REPLIES);
+    let (failed_tx, failed_rx) = watch::channel(None);
+    let writer_task = tokio::spawn(run_writer(
+        write,
+        writer_rx,
+        state.clone(),
+        events,
+        Duration::from_secs(3),
+        failed_tx,
+    ));
     let reader = tokio::spawn(connection.run(
         BufReader::with_capacity(1024, read),
-        writer,
+        writer_tx.clone(),
+        failed_rx,
         surface,
         layout,
         None,
-        Duration::from_secs(3),
     ));
     let link = Link {
         name: "fence".into(),
         state: state.clone(),
-        writer: weak_writer,
+        writer: Some(writer_tx),
         updates,
         reader: Some(reader),
-        timeout: Duration::from_secs(3),
+        writer_task: Some(writer_task),
         bytes: Arc::new(AtomicU64::new(0)),
     };
 
-    // 1. Server advertises Fence support and sends baseline frame
     peer.write_all(&[248, 0, 0, 0, 128, 0, 0, 0, 1, 7])
         .await
         .unwrap();
@@ -175,7 +192,6 @@ async fn incremental_fence_capture_reuses_unchanged_frame_and_applies_dirty_rect
     });
     first_task.await.unwrap();
 
-    // First capture has no baseline frame yet -> sends incremental=0
     let server = async {
         let mut req = [0u8; 10];
         peer.read_exact(&mut req).await.unwrap();
@@ -186,20 +202,17 @@ async fn incremental_fence_capture_reuses_unchanged_frame_and_applies_dirty_rect
         .await
         .unwrap();
 
-        // Second capture: baseline exists + Fence supported -> incremental=1 + Fence(Request|BlockBefore)
         let mut inc_fence = [0u8; 27];
         peer.read_exact(&mut inc_fence).await.unwrap();
         assert_eq!(inc_fence[..2], [3, 1]);
         assert_eq!(inc_fence[10], 248);
         assert_eq!(&inc_fence[14..19], &[0x80, 0, 0, 1, 8]);
-        // Reply with Fence only (0 pixels transferred!)
         let mut reply = [0u8; 17];
         reply[0] = 248;
         reply[8] = 8;
         reply[9..17].copy_from_slice(&inc_fence[19..27]);
         peer.write_all(&reply).await.unwrap();
 
-        // Third capture: dirty 1x1 pixel update + Fence reply
         peer.read_exact(&mut inc_fence).await.unwrap();
         assert_eq!(inc_fence[..2], [3, 1]);
         peer.write_all(&[

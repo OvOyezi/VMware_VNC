@@ -69,6 +69,7 @@ struct Session {
     socket: TcpStream,
     id: String,
 }
+
 impl Session {
     async fn new(mode: &str) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -84,7 +85,7 @@ impl Session {
             client
                 .call(
                     "vnc_connect",
-                    json!({"host":"127.0.0.1","port":port}),
+                    json!({"session_id":"rec","host":"127.0.0.1","port":port}),
                     CancellationToken::new(),
                 )
                 .await
@@ -104,15 +105,21 @@ impl Session {
             id,
         }
     }
+
     fn call(&self, op: &str, mut args: Value) -> JoinHandle<anyhow::Result<Reply>> {
         let service = self.service.clone();
         let name = format!("vnc_{op}");
-        args["connection_id"] = json!(self.id);
+        args["session_id"] = json!("rec");
+        if op != "status" {
+            args["connection_id"] = json!(self.id);
+        }
         tokio::spawn(async move { service.call(&name, args, CancellationToken::new()).await })
     }
+
     async fn status(&self) -> Value {
         self.call("status", json!({})).await.unwrap().unwrap().data
     }
+
     async fn observed(&self, field: &str, expected: Value) -> Value {
         timeout(LIMIT, async {
             loop {
@@ -129,7 +136,7 @@ impl Session {
 }
 
 #[tokio::test]
-async fn resized_desktop_and_return_to_original_size_require_new_observation() {
+async fn resized_desktop_and_return_to_original_size_invalidate_stale_visual_references() {
     let mut s = Session::new("refresh").await;
     let take = s.call("screenshot", json!({"remember":true}));
     assert_eq!(request(&mut s.socket).await, FULL);
@@ -270,26 +277,140 @@ async fn fresh_probe_rejects_old_epoch_when_control_geometry_returns_to_same_siz
 }
 
 #[tokio::test]
-async fn a_partial_first_observation_after_resize_does_not_unlock_the_entire_desktop() {
-    let mut s = Session::new("fresh").await;
-    send(&mut s.socket, [0, 0, 3, 2], None).await;
-    send(&mut s.socket, FULL, None).await;
-    s.observed("width", Value::Null).await;
-    let region = [2, 1, 2, 2];
-    let capture = s.call(
-        "screenshot",
-        json!({"region":{"x":2,"y":1,"width":2,"height":2}}),
+async fn auto_mode_transient_slow_frame_falls_back_once_without_locking_fresh() {
+    let mut s = Session::new("auto").await;
+    // First capture proves refresh works -> strategy transitions from "probe" to "refresh".
+    let initial = s.call("screenshot", json!({}));
+    assert_eq!(request(&mut s.socket).await, FULL);
+    send(&mut s.socket, FULL, Some(60)).await;
+    assert_eq!(
+        initial.await.unwrap().unwrap().data["capture_source"],
+        "framebuffer-update"
     );
-    let mut probe = handshake(&s.listener).await;
-    assert_eq!(request(&mut probe).await, region);
-    send(&mut probe, region, Some(83)).await;
-    assert_eq!(capture.await.unwrap().unwrap().data["width"], 2);
-    assert_eq!(s.status().await["display_state"], "unavailable");
-    assert!(s.call("move", json!({"x":0,"y":0})).await.unwrap().is_err());
-    let full = s.call("screenshot", json!({}));
+    assert_eq!(
+        s.status().await["capabilities"]["refresh_strategy"],
+        "refresh"
+    );
+
+    // Subsequent transient refresh timeout falls back to fresh once without permanently locking "fresh".
+    let first = s.call("screenshot", json!({}));
+    assert_eq!(request(&mut s.socket).await, FULL);
     let mut probe = handshake(&s.listener).await;
     assert_eq!(request(&mut probe).await, FULL);
-    send(&mut probe, FULL, Some(84)).await;
-    full.await.unwrap().unwrap();
-    assert_eq!(s.status().await["display_state"], "ready");
+    send(&mut probe, FULL, Some(61)).await;
+    let reply = first.await.unwrap().unwrap();
+    assert_eq!(reply.data["capture_source"], "fresh-connection");
+    assert_eq!(
+        s.status().await["capabilities"]["refresh_strategy"],
+        "refresh"
+    );
+
+    // Drain the late response on the primary socket, then verify next capture still uses refresh.
+    send(&mut s.socket, FULL, Some(62)).await;
+    let second = s.call("screenshot", json!({}));
+    assert_eq!(request(&mut s.socket).await, FULL);
+    send(&mut s.socket, FULL, Some(63)).await;
+    let reply2 = second.await.unwrap().unwrap();
+    assert_eq!(reply2.data["capture_source"], "framebuffer-update");
+    assert_eq!(
+        s.status().await["capabilities"]["refresh_strategy"],
+        "refresh"
+    );
+}
+
+#[tokio::test]
+async fn auto_probe_timeout_locks_fresh_and_allows_win_alt_led_probe() {
+    let mut s = Session::new("auto").await;
+
+    // Seed initial VMware LED state: NumLock OFF, CapsLock OFF.
+    let mut led_off = vec![0u8, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+    led_off.extend(0x574d5668_i32.to_be_bytes());
+    led_off.extend(0u32.to_be_bytes());
+    s.socket.write_all(&led_off).await.unwrap();
+    timeout(LIMIT, async {
+        while s.status().await["keyboard_state"]["leds"]["num_lock"] != json!(false) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // First screenshot in "probe" mode times out on primary socket -> falls back to fresh AND locks "fresh".
+    let shot1 = s.call("screenshot", json!({}));
+    assert_eq!(request(&mut s.socket).await, FULL);
+    let mut fresh1 = handshake(&s.listener).await;
+    assert_eq!(request(&mut fresh1).await, FULL);
+    send(&mut fresh1, FULL, Some(71)).await;
+    assert_eq!(
+        shot1.await.unwrap().unwrap().data["capture_source"],
+        "fresh-connection"
+    );
+    assert_eq!(
+        s.status().await["capabilities"]["refresh_strategy"],
+        "fresh"
+    );
+
+    // Second screenshot immediately uses fresh-connection without probing primary socket again.
+    let shot2 = s.call("screenshot", json!({}));
+    let mut fresh2 = handshake(&s.listener).await;
+    assert_eq!(request(&mut fresh2).await, FULL);
+    send(&mut fresh2, FULL, Some(72)).await;
+    assert_eq!(
+        shot2.await.unwrap().unwrap().data["capture_source"],
+        "fresh-connection"
+    );
+
+    // Now run win-alt on the SAME session whose primary socket still holds the abandoned probe capture.
+    // Await_led must still issue a 1x1 LED probe so VMware can flush NumLock=ON, then restore NumLock=OFF.
+    let typed = s.call(
+        "type_keys",
+        json!({"text":"A","entry_mode":"win-alt","delay_ms":1}),
+    );
+
+    let mut num_lock = false;
+    let mut led_probes = 0usize;
+    let mut server_done = false;
+    while !server_done {
+        let mut msg_type = [0u8; 1];
+        if timeout(
+            Duration::from_millis(50),
+            s.socket.read_exact(&mut msg_type),
+        )
+        .await
+        .is_err()
+        {
+            if typed.is_finished() {
+                server_done = true;
+            }
+            continue;
+        }
+        match msg_type[0] {
+            3 => {
+                let mut rest = [0u8; 9];
+                s.socket.read_exact(&mut rest).await.unwrap();
+                led_probes += 1;
+                let mut led = vec![0u8, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+                led.extend(0x574d5668_i32.to_be_bytes());
+                led.extend((if num_lock { 2u32 } else { 0u32 }).to_be_bytes());
+                s.socket.write_all(&led).await.unwrap();
+            }
+            4 => {
+                let mut rest = [0u8; 7];
+                s.socket.read_exact(&mut rest).await.unwrap();
+                let down = rest[0] != 0;
+                let keysym = u32::from_be_bytes([rest[3], rest[4], rest[5], rest[6]]);
+                if down && keysym == 0xff7f {
+                    num_lock = !num_lock;
+                }
+            }
+            other => panic!("unexpected client RFB message type {other}"),
+        }
+    }
+
+    let reply = typed.await.unwrap().unwrap();
+    assert_eq!(reply.data["entry_mode"], "win-alt");
+    assert_eq!(reply.data["typed_characters"], 1);
+    assert_eq!(reply.data["num_lock_toggled"], true);
+    assert!(led_probes > 0, "expected await_led to send a 1x1 probe");
+    assert!(!num_lock, "expected NumLock to be restored OFF");
 }

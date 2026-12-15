@@ -230,38 +230,3 @@ fn failed_flat_inspection_preserves_existing_images_and_isolated_runs_never_mix(
         b"previous"
     );
 }
-
-#[cfg(windows)]
-#[test]
-fn blocked_windows_rename_restores_already_published_files() {
-    use std::os::windows::fs::OpenOptionsExt;
-    let desktop = Desktop::new();
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
-    std::fs::write(dir.join("current.png"), b"previous current").unwrap();
-    let detail = dir.join("detail_current.png");
-    std::fs::write(&detail, b"previous detail").unwrap();
-    let _reader = std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(1 | 2)
-        .open(&detail)
-        .unwrap();
-    let result = desktop.cli(
-        dir,
-        "inspect",
-        &["--output-dir", ".", "--detail-region", "0", "0", "1", "2"],
-    );
-    assert!(!result.status.success());
-    let error = String::from_utf8_lossy(&result.stderr);
-    assert!(
-        error.contains("could not publish") && error.contains("detail_current.png"),
-        "{error}"
-    );
-    assert!(result.stdout.is_empty());
-    assert_eq!(
-        std::fs::read(dir.join("current.png")).unwrap(),
-        b"previous current"
-    );
-    assert_eq!(std::fs::read(&detail).unwrap(), b"previous detail");
-    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 2);
-}

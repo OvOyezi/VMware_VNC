@@ -10,7 +10,7 @@ description = "Observe and operate virtual desktops via RFB, MCP stdio and a com
 anyhow = "1"
 base64ct = { version = "1", features = ["alloc"] }
 clap = "4"
-des = { version = "0.8", features = ["zeroize"] }
+des = "0.8"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 futures-util = { version = "0.3", features = ["sink"] }
 image = { version = "0.25", default-features = false, features = ["png","jpeg"] }
@@ -28,10 +28,9 @@ toml = { version = "1", default-features = false, features = ["std", "serde", "p
 tempfile = "3"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
-zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["process", "termios"] }
+rustix = { version = "1", features = ["termios"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rustix = { version = "1", features = ["pty"] }

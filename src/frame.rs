@@ -4,14 +4,17 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Instant;
 
-pub const MAX_PIXELS: usize = 16_777_216;
+pub const MAX_PIXELS: usize = 33_554_432;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Rect {
     pub x: u32,
     pub y: u32,
     pub width: u32,
     pub height: u32,
 }
+
 impl Rect {
     pub fn new(x: u32, y: u32, width: u32, height: u32) -> Self {
         Self {
@@ -56,6 +59,15 @@ impl Rect {
     }
 }
 
+pub fn push_dirty(dirty: &mut Vec<Rect>, area: Rect, bounds: Rect) {
+    if dirty.len() < 256 {
+        dirty.push(area);
+    } else {
+        dirty.clear();
+        dirty.push(bounds);
+    }
+}
+
 #[inline]
 fn low_mask(bits: usize) -> u64 {
     if bits >= 64 {
@@ -70,6 +82,7 @@ pub struct Coverage {
     words: Vec<u64>,
     remaining: usize,
 }
+
 impl Coverage {
     pub fn new(bounds: Rect) -> Self {
         Self {
@@ -81,6 +94,25 @@ impl Coverage {
     #[inline]
     fn index(&self, x: u32, y: u32) -> usize {
         ((y - self.bounds.y) * self.bounds.width + x - self.bounds.x) as usize
+    }
+    #[inline]
+    fn get_bit(&self, pos: usize) -> bool {
+        (self.words[pos / 64] >> (pos % 64)) & 1 != 0
+    }
+    #[inline]
+    fn set_bit(&mut self, pos: usize, value: bool) {
+        let mask = 1u64 << (pos % 64);
+        let word = &mut self.words[pos / 64];
+        let prev = (*word & mask) != 0;
+        if value != prev {
+            if value {
+                *word |= mask;
+                self.remaining -= 1;
+            } else {
+                *word &= !mask;
+                self.remaining += 1;
+            }
+        }
     }
     #[inline]
     fn set_range(&mut self, start: usize, len: usize) {
@@ -95,9 +127,8 @@ impl Coverage {
         if first_word == last_word {
             let mask = low_mask(len) << first_bit;
             let w = &mut self.words[first_word];
-            let newly = (!*w & mask).count_ones() as usize;
+            self.remaining -= (!*w & mask).count_ones() as usize;
             *w |= mask;
-            self.remaining -= newly;
             return;
         }
         let head_mask = u64::MAX << first_bit;
@@ -114,27 +145,6 @@ impl Coverage {
         let w = &mut self.words[last_word];
         self.remaining -= (!*w & tail_mask).count_ones() as usize;
         *w |= tail_mask;
-    }
-    #[inline]
-    fn count_ones_range(&self, start: usize, len: usize) -> usize {
-        if len == 0 {
-            return 0;
-        }
-        let end = start + len;
-        let first_word = start / 64;
-        let first_bit = start % 64;
-        let last_word = (end - 1) / 64;
-        let last_bits = ((end - 1) % 64) + 1;
-        if first_word == last_word {
-            let mask = low_mask(len) << first_bit;
-            return (self.words[first_word] & mask).count_ones() as usize;
-        }
-        let mut total = (self.words[first_word] & (u64::MAX << first_bit)).count_ones() as usize;
-        for &w in &self.words[first_word + 1..last_word] {
-            total += w.count_ones() as usize;
-        }
-        total += (self.words[last_word] & low_mask(last_bits)).count_ones() as usize;
-        total
     }
     #[inline]
     fn all_set_range(&self, start: usize, len: usize) -> bool {
@@ -162,32 +172,6 @@ impl Coverage {
         }
         let tail_mask = low_mask(last_bits);
         (self.words[last_word] & tail_mask) == tail_mask
-    }
-    #[inline]
-    fn extract_bits(&self, pos: usize, count: usize) -> u64 {
-        let word = pos / 64;
-        let bit = pos % 64;
-        let low = self.words[word] >> bit;
-        let combined = if bit + count > 64 {
-            low | (self.words[word + 1] << (64 - bit))
-        } else {
-            low
-        };
-        combined & low_mask(count)
-    }
-    #[inline]
-    fn write_bits(&mut self, pos: usize, count: usize, value: u64) {
-        let word = pos / 64;
-        let bit = pos % 64;
-        let mask = low_mask(count);
-        let v = value & mask;
-        let low_mask_shifted = mask << bit;
-        self.words[word] = (self.words[word] & !low_mask_shifted) | (v << bit);
-        if bit + count > 64 {
-            let hi_bits = bit + count - 64;
-            let hi_mask = low_mask(hi_bits);
-            self.words[word + 1] = (self.words[word + 1] & !hi_mask) | (v >> (64 - bit));
-        }
     }
     pub fn mark(&mut self, area: Rect) {
         if self.complete() {
@@ -219,24 +203,15 @@ impl Coverage {
         if self.words.is_empty() || width == 0 || src == dst {
             return;
         }
-        let old_dst = self.count_ones_range(dst, width);
-        let src_ones = self.count_ones_range(src, width);
-        self.remaining = self.remaining + old_dst - src_ones;
         if dst < src {
-            let mut offset = 0;
-            while offset < width {
-                let chunk = (width - offset).min(64);
-                let bits = self.extract_bits(src + offset, chunk);
-                self.write_bits(dst + offset, chunk, bits);
-                offset += chunk;
+            for offset in 0..width {
+                let bit = self.get_bit(src + offset);
+                self.set_bit(dst + offset, bit);
             }
         } else {
-            let mut end = width;
-            while end > 0 {
-                let chunk = end.min(64);
-                end -= chunk;
-                let bits = self.extract_bits(src + end, chunk);
-                self.write_bits(dst + end, chunk, bits);
+            for offset in (0..width).rev() {
+                let bit = self.get_bit(src + offset);
+                self.set_bit(dst + offset, bit);
             }
         }
         if self.remaining == 0 {
@@ -264,17 +239,20 @@ pub struct Frame {
     pub updated: Vec<Rect>,
     pub encoding: &'static str,
 }
+
 impl Frame {
     pub fn bounds(&self) -> Rect {
         Rect::full(self.image.width(), self.image.height())
     }
 }
+
 pub struct Surface {
     image: Arc<RgbImage>,
     known: Coverage,
     dirty: Vec<Rect>,
     pub encoding: &'static str,
 }
+
 impl Surface {
     pub fn new(width: u32, height: u32) -> Result<Self> {
         let rect = Rect::full(width, height);
@@ -394,13 +372,9 @@ impl Surface {
         Ok(())
     }
     fn changed(&mut self, r: Rect, encoding: &'static str) {
+        let bounds = self.bounds();
         self.encoding = encoding;
-        if self.dirty.len() < 256 {
-            self.dirty.push(r)
-        } else {
-            self.dirty.clear();
-            self.dirty.push(self.bounds())
-        }
+        push_dirty(&mut self.dirty, r, bounds);
     }
     pub fn publish(&mut self) -> Option<Frame> {
         self.publish_region(None)

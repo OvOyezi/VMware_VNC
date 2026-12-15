@@ -1,20 +1,19 @@
 use anyhow::{Result, bail};
-use zeroize::Zeroizing;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) enum VncAuth {
     #[default]
     Empty,
-    Key(Box<Zeroizing<[u8; 8]>>),
+    Key([u8; 8]),
     InvalidLatin1,
 }
 
 impl VncAuth {
-    pub fn from_password(password: Zeroizing<String>) -> Self {
+    pub fn from_password(password: &str) -> Self {
         if password.is_empty() {
             return Self::Empty;
         }
-        let mut key = Box::new(Zeroizing::new([0; 8]));
+        let mut key = [0u8; 8];
         for (i, c) in password.chars().enumerate() {
             let Ok(byte) = u8::try_from(c as u32) else {
                 return Self::InvalidLatin1;
@@ -45,14 +44,16 @@ mod tests {
 
     #[test]
     fn vnc_keys_preserve_latin1_validation_and_the_eight_byte_wire_format() {
-        let parse = |s: &str| VncAuth::from_password(Zeroizing::new(s.to_owned()));
-        assert!(parse("").is_empty());
-        assert_eq!(parse("aé").key().unwrap(), &[0x86, 0x97, 0, 0, 0, 0, 0, 0]);
+        assert!(VncAuth::from_password("").is_empty());
         assert_eq!(
-            parse("1234567890").key().unwrap(),
-            parse("12345678").key().unwrap()
+            VncAuth::from_password("aé").key().unwrap(),
+            &[0x86, 0x97, 0, 0, 0, 0, 0, 0]
         );
-        let invalid = parse("12345678中");
+        assert_eq!(
+            VncAuth::from_password("1234567890").key().unwrap(),
+            VncAuth::from_password("12345678").key().unwrap()
+        );
+        let invalid = VncAuth::from_password("12345678中");
         assert!(!invalid.is_empty());
         assert!(invalid.key().is_err());
     }

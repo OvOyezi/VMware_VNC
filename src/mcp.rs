@@ -11,18 +11,20 @@ use std::{
     task::{Context, Poll},
 };
 use tokio::io::{AsyncRead, ReadBuf};
+
 struct Server(Arc<Service>);
+
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_instructions(concat!(
-                "Use a distinct session_id for each desktop and its returned connection_id on each action. ",
+                "Use a distinct session_id for each desktop and pass its returned connection_id on each action. ",
                 "View the screenshot or its image attachment before choosing coordinates. ",
-                "Use native pixel coordinates and add the crop origin for regional images. ",
-                "Verify the screen after input. A failed action may already have sent input."
+                "Use native pixel coordinates and add the crop origin for regional images."
             ))
             .with_server_info(Implementation::new("vmware-vnc", env!("CARGO_PKG_VERSION")))
     }
+
     async fn list_tools(
         &self,
         _: Option<PaginatedRequestParams>,
@@ -32,10 +34,11 @@ impl ServerHandler for Server {
             .0
             .tools
             .iter()
-            .map(|(k, v)| Tool::new(k.clone(), v.description, v.input_schema()))
+            .map(|(k, v)| Tool::new(k.clone(), v.description, v.schema.clone()))
             .collect();
         Ok(ListToolsResult::with_all_items(items))
     }
+
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
@@ -79,10 +82,12 @@ impl ServerHandler for Server {
         Ok(result.into())
     }
 }
+
 struct HostInput<R> {
     reader: R,
     service: Arc<Service>,
 }
+
 impl<R: AsyncRead + Unpin> AsyncRead for HostInput<R> {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -103,6 +108,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for HostInput<R> {
         result
     }
 }
+
 pub async fn serve(engine: Arc<Service>) -> Result<()> {
     let (reader, writer) = rmcp::transport::stdio();
     let input = HostInput {
@@ -111,7 +117,7 @@ pub async fn serve(engine: Arc<Service>) -> Result<()> {
     };
     let running = Server(engine.clone()).serve((input, writer)).await?;
     let result = running.waiting().await;
-    engine.shutdown().await?;
+    engine.shutdown().await;
     result?;
     Ok(())
 }

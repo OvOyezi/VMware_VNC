@@ -4,7 +4,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU8, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -13,6 +13,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use vmware_vnc::{config::Config, service::Service};
+
 struct Peer {
     port: u16,
     tile_blue: Arc<AtomicU8>,
@@ -54,6 +55,7 @@ impl Peer {
         }
     }
 }
+
 async fn serve(
     mut s: TcpStream,
     events: Arc<Mutex<Vec<Vec<u8>>>>,
@@ -124,6 +126,7 @@ async fn serve(
         }
     }
 }
+
 fn engine() -> Arc<Service> {
     let mut c = Config::read().unwrap();
     c.timeout = Duration::from_secs(2);
@@ -132,10 +135,12 @@ fn engine() -> Arc<Service> {
     c.sessions = 4;
     Service::new(c)
 }
+
 async fn call(s: &Service, op: &str, a: Value) -> anyhow::Result<vmware_vnc::picture::Reply> {
     s.call(&format!("vnc_{op}"), a, CancellationToken::new())
         .await
 }
+
 async fn connect(s: &Service, p: &Peer, name: &str) -> String {
     call(
         s,
@@ -149,6 +154,7 @@ async fn connect(s: &Service, p: &Peer, name: &str) -> String {
         .unwrap()
         .into()
 }
+
 fn ids(s: &str, id: &str, mut v: Value) -> Value {
     v["session_id"] = s.into();
     v["connection_id"] = id.into();
@@ -203,8 +209,9 @@ async fn four_desktops_and_a_reconnect_keep_input_isolated() {
         call(&service, "sessions", json!({})).await.unwrap().data["session_count"],
         4
     );
-    service.shutdown().await.unwrap();
+    service.shutdown().await;
 }
+
 #[test]
 fn mcp_images_use_standard_padded_base64() {
     for (bytes, expected) in [
@@ -216,14 +223,19 @@ fn mcp_images_use_standard_padded_base64() {
             data: json!({}),
             images: vec![(String::new(), json!({"format":"png"}), bytes)],
         };
-        let blocks = reply.content();
-        assert_eq!(blocks[1]["mimeType"], "image/png");
-        assert_eq!(blocks[1]["data"], expected);
+        let blocks = reply.content_blocks();
+        match &blocks[1] {
+            rmcp::model::ContentBlock::Image(img) => {
+                assert_eq!(img.mime_type, "image/png");
+                assert_eq!(img.data, expected);
+            }
+            other => panic!("expected image block, got {other:?}"),
+        }
     }
 }
 
 #[tokio::test]
-async fn guarded_click_skips_changed_or_unobserved_targets() {
+async fn guarded_click_skips_changed_targets_and_clicks_matching_targets() {
     let s = engine();
     let peer = Peer::new().await;
     let id = connect(&s, &peer, "editor").await;
@@ -272,7 +284,7 @@ async fn guarded_click_skips_changed_or_unobserved_targets() {
     .await
     .unwrap();
     assert_eq!(accepted.data["click_sent"], true);
-    assert_eq!(accepted.data["application_verified"], false);
+    assert!(accepted.data.get("application_verified").is_none());
     tokio::time::timeout(Duration::from_secs(1), async {
         while peer.events.lock().unwrap().len() < 3 {
             tokio::task::yield_now().await;
@@ -288,7 +300,7 @@ async fn guarded_click_skips_changed_or_unobserved_targets() {
             vec![5, 0, 0, 1, 0, 2]
         ]
     );
-    s.shutdown().await.unwrap();
+    s.shutdown().await;
 }
 
 #[tokio::test]
@@ -346,7 +358,7 @@ async fn cli_guard_reads_a_cropped_png_and_reports_a_mismatch_without_clicking()
 }
 
 #[tokio::test]
-async fn hover_that_changes_the_control_prevents_the_button_press() {
+async fn click_if_matches_optional_verify_after_move_detects_post_hover_changes() {
     let s = engine();
     let peer = Peer::new().await;
     let id = connect(&s, &peer, "hover").await;
@@ -361,7 +373,12 @@ async fn hover_that_changes_the_control_prevents_the_button_press() {
     let args = ids(
         "hover",
         &id,
-        json!({"x":2,"y":1,"reference_id":reference.data["reference_id"]}),
+        json!({
+            "x": 2,
+            "y": 1,
+            "reference_id": reference.data["reference_id"],
+            "verify_after_move": true
+        }),
     );
     let action = tokio::spawn(async move { call(&worker, "click_if_matches", args).await });
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -377,7 +394,7 @@ async fn hover_that_changes_the_control_prevents_the_button_press() {
     assert_eq!(reply.data["click_sent"], false);
     assert_eq!(reply.data["difference"]["changed_pixels"], 1);
     assert_eq!(*peer.events.lock().unwrap(), vec![vec![5, 0, 0, 2, 0, 1]]);
-    s.shutdown().await.unwrap();
+    s.shutdown().await;
 }
 
 #[tokio::test]
@@ -399,7 +416,18 @@ async fn exact_pixels_and_references_are_scoped_to_the_capture() {
     );
     let before = p.requests.load(Ordering::SeqCst);
     let region = json!({"x":1,"y":1,"width":3,"height":2});
-    let inspection=call(&engine,"inspect",target(json!({"frame_id":snap.data["frame_id"],"region":region,"reference_id":snap.data["reference_id"],"points":[{"x":2,"y":1}]}))).await.unwrap();
+    let inspection = call(
+        &engine,
+        "inspect",
+        target(json!({
+            "frame_id": snap.data["frame_id"],
+            "region": region,
+            "reference_id": snap.data["reference_id"],
+            "points": [{"x":2,"y":1}]
+        })),
+    )
+    .await
+    .unwrap();
     assert_eq!(inspection.data["points"][0]["rgb"], json!([2, 1, 97]));
     assert_eq!(inspection.data["comparison"]["total_pixels"], 6);
     assert_eq!(p.requests.load(Ordering::SeqCst), before);
@@ -435,31 +463,11 @@ async fn exact_pixels_and_references_are_scoped_to_the_capture() {
             .is_err()
     );
     assert!(p.events.lock().unwrap().is_empty());
-    engine.shutdown().await.unwrap();
+    engine.shutdown().await;
 }
 
 #[tokio::test]
-async fn sleep_releases_the_desktop_and_detects_replacement() {
-    let s = engine();
-    let p = Peer::new().await;
-    let id = connect(&s, &p, "room").await;
-    let worker = s.clone();
-    let args = ids("room", &id, json!({"seconds":0.4}));
-    let wait = tokio::spawn(async move { call(&worker, "wait", args).await });
-    tokio::time::sleep(Duration::from_millis(45)).await;
-    let moved = tokio::time::timeout(
-        Duration::from_millis(150),
-        call(&s, "move", ids("room", &id, json!({"x":1,"y":2}))),
-    )
-    .await;
-    assert!(moved.unwrap().is_ok());
-    connect(&s, &p, "room").await;
-    assert!(wait.await.unwrap().is_err());
-    s.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn timeout_and_cancellation_do_not_issue_an_extra_input() {
+async fn timeout_and_cancellation_preserve_connection_and_do_not_send_extra_input() {
     let mut c = Config::read().unwrap();
     c.timeout = Duration::from_secs(1);
     c.budget = Duration::from_millis(300);
@@ -480,9 +488,13 @@ async fn timeout_and_cancellation_do_not_issue_an_extra_input() {
     let token = CancellationToken::new();
     let ct = token.clone();
     let worker = s.clone();
-    let args = ids("short", &id, json!({"seconds":3}));
-    let pending = tokio::spawn(async move { worker.call("vnc_wait", args, ct).await });
-    tokio::task::yield_now().await;
+    let args = ids(
+        "short",
+        &id,
+        json!({"condition":"stable","timeout":3.0,"stable_for":2.0}),
+    );
+    let pending = tokio::spawn(async move { worker.call("vnc_wait_for", args, ct).await });
+    tokio::time::sleep(Duration::from_millis(30)).await;
     token.cancel();
     assert!(pending.await.unwrap().is_err());
     assert!(p.events.lock().unwrap().is_empty());
@@ -493,7 +505,92 @@ async fn timeout_and_cancellation_do_not_issue_an_extra_input() {
             .data["connection_id"],
         id
     );
-    s.shutdown().await.unwrap();
+    s.shutdown().await;
+}
+
+#[tokio::test]
+async fn readonly_screenshot_timeout_preserves_the_live_connection() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        s.write_all(b"RFB 003.008\n").await.unwrap();
+        s.read_exact(&mut [0; 12]).await.unwrap();
+        s.write_all(&[1, 1]).await.unwrap();
+        s.read_u8().await.unwrap();
+        s.write_u32(0).await.unwrap();
+        s.read_u8().await.unwrap();
+        let mut init = vec![
+            0, 2, 0, 2, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0,
+        ];
+        init.extend([0, 0, 0, 1, b't']);
+        s.write_all(&init).await.unwrap();
+        let mut first_reply_sent = false;
+        while let Ok(msg) = s.read_u8().await {
+            match msg {
+                0 => {
+                    s.read_exact(&mut [0; 19]).await.unwrap();
+                }
+                2 => {
+                    s.read_u8().await.unwrap();
+                    let n = s.read_u16().await.unwrap();
+                    s.read_exact(&mut vec![0; n as usize * 4]).await.unwrap();
+                }
+                3 => {
+                    let mut req = [0; 9];
+                    s.read_exact(&mut req).await.unwrap();
+                    if !first_reply_sent {
+                        first_reply_sent = true;
+                        let mut reply = vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 2, 0, 0, 0, 0];
+                        reply.extend([10, 20, 30, 0].repeat(4));
+                        s.write_all(&reply).await.unwrap();
+                    }
+                    // Second screenshot request intentionally stalls to trigger action budget timeout.
+                }
+                5 => {
+                    s.read_exact(&mut [0; 5]).await.unwrap();
+                }
+                _ => break,
+            }
+        }
+    });
+
+    let mut c = Config::read().unwrap();
+    c.timeout = Duration::from_secs(2);
+    c.budget = Duration::from_millis(120);
+    c.mode = "refresh".into();
+    c.profiles = None;
+    let s = Service::new(c);
+    let id = call(
+        &s,
+        "connect",
+        json!({"session_id":"ro","host":"127.0.0.1","port":port}),
+    )
+    .await
+    .unwrap()
+    .data["connection_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Screenshot times out under action budget, but must NOT tear down the live connection.
+    assert!(
+        call(&s, "screenshot", ids("ro", &id, json!({})))
+            .await
+            .is_err()
+    );
+    let status = call(&s, "status", json!({"session_id":"ro"}))
+        .await
+        .unwrap()
+        .data;
+    assert_eq!(status["connected"], true);
+    assert_eq!(status["connection_id"], id);
+    call(&s, "move", ids("ro", &id, json!({"x":1,"y":1})))
+        .await
+        .unwrap();
+
+    s.shutdown().await;
+    server.abort();
 }
 
 #[tokio::test]
@@ -521,7 +618,7 @@ async fn cancelled_calls_do_not_reserve_replace_or_operate_a_desktop() {
         id
     );
     assert!(p.events.lock().unwrap().is_empty());
-    s.shutdown().await.unwrap();
+    s.shutdown().await;
 }
 
 #[tokio::test]
@@ -583,9 +680,6 @@ async fn completed_waits_can_return_while_the_desktop_is_typing() {
         .clone();
     let before = p.requests.load(Ordering::SeqCst);
     let waiter = s.clone();
-    let args = ids("waiter", &id, json!({"seconds":0.3}));
-    let sleep = tokio::spawn(async move { call(&waiter, "wait", args).await });
-    let waiter = s.clone();
     let args = ids(
         "waiter",
         &id,
@@ -602,13 +696,12 @@ async fn completed_waits_can_return_while_the_desktop_is_typing() {
     let worker = s.clone();
     let args = ids("waiter", &id, json!({"text":"abcdef", "delay_ms":175}));
     let typing = tokio::spawn(async move { call(&worker, "type_keys", args).await });
-    assert!(sleep.await.unwrap().is_ok());
     let observation = visual.await.unwrap().unwrap();
     assert_eq!(observation.data["timed_out"], true);
     assert!(!typing.is_finished());
     assert!(!p.events.lock().unwrap().is_empty());
     typing.await.unwrap().unwrap();
-    s.shutdown().await.unwrap();
+    s.shutdown().await;
 }
 
 #[tokio::test]
@@ -629,12 +722,16 @@ async fn shutdown_releases_the_current_key_and_stops_pending_input() {
     let queued = s.clone();
     let args = ids("active", &id, json!({"key":"Return"}));
     let enter = tokio::spawn(async move { call(&queued, "keypress", args).await });
-    s.shutdown().await.unwrap();
+    s.shutdown().await;
     assert!(typing.await.unwrap().is_err() && enter.await.unwrap().is_err());
     assert!(
-        call(&s, "connect", json!({"host":"127.0.0.1","port":peer.port}))
-            .await
-            .is_err()
+        call(
+            &s,
+            "connect",
+            json!({"session_id":"after","host":"127.0.0.1","port":peer.port})
+        )
+        .await
+        .is_err()
     );
     tokio::time::timeout(Duration::from_secs(1), async {
         while peer.events.lock().unwrap().len() < 2 {
@@ -688,10 +785,14 @@ async fn closing_host_stdin_cancels_an_active_stdio_request() {
         json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
     )
     .await;
-    send(&mut input, json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"vnc_connect","arguments":{"host":"127.0.0.1","port":peer.port}}})).await;
+    send(&mut input, json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"vnc_connect","arguments":{"session_id":"stdio","host":"127.0.0.1","port":peer.port}}})).await;
     let line: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
     assert_ne!(line["result"]["isError"], true, "{line}");
-    send(&mut input,json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"vnc_type_keys","arguments":{"text":"abcd","delay_ms":400}}})).await;
+    let cid = line["result"]["structuredContent"]["connection_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    send(&mut input,json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"vnc_type_keys","arguments":{"session_id":"stdio","connection_id":cid,"text":"abcd","delay_ms":400}}})).await;
     tokio::time::timeout(Duration::from_secs(3), async {
         while peer.events.lock().unwrap().is_empty() {
             tokio::task::yield_now().await;
@@ -723,8 +824,12 @@ async fn the_idle_reaper_skips_active_waits_and_reclaims_finished_sessions() {
     let id = connect(&s, &p, "idle").await;
     Service::start_reaper(&s);
     let worker = s.clone();
-    let args = ids("idle", &id, json!({"seconds":0.24}));
-    let wait = tokio::spawn(async move { call(&worker, "wait", args).await });
+    let args = ids(
+        "idle",
+        &id,
+        json!({"condition":"stable","timeout":0.24,"interval":0.1,"stable_for":0.2}),
+    );
+    let wait = tokio::spawn(async move { call(&worker, "wait_for", args).await });
     tokio::time::sleep(Duration::from_millis(130)).await;
     assert_eq!(
         call(&s, "sessions", json!({})).await.unwrap().data["session_count"],
@@ -744,7 +849,7 @@ async fn the_idle_reaper_skips_active_waits_and_reclaims_finished_sessions() {
 }
 
 #[tokio::test]
-async fn cli_screenshot_reuses_initial_handshake_frame_without_a_second_capture() {
+async fn cli_screenshot_reuses_initial_frame_and_keypress_skips_initial_frame() {
     let peer = Peer::new().await;
     let dir = tempfile::tempdir().unwrap();
     let out_file = dir.path().join("single.png");
@@ -772,6 +877,56 @@ async fn cli_screenshot_reuses_initial_handshake_frame_without_a_second_capture(
     let img = image::open(&out_file).unwrap().into_rgb8();
     assert_eq!(img.dimensions(), (5, 4));
     assert_eq!(img.get_pixel(4, 3).0, [4, 3, 97]);
+
+    // Non-visual CLI commands skip downloading a full-screen framebuffer on connect.
+    let key_out = tokio::process::Command::new(env!("CARGO_BIN_EXE_vmware-vnc"))
+        .args(["keypress", "enter", "--host", "127.0.0.1", "--port", &port])
+        .env("VNC_PROFILES_FILE", "")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        key_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&key_out.stderr)
+    );
+    assert_eq!(peer.requests.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn scroll_is_fast_and_key_up_can_release_individual_keys() {
+    let s = engine();
+    let peer = Peer::new().await;
+    let id = connect(&s, &peer, "fast").await;
+
+    let started = Instant::now();
+    call(
+        &s,
+        "scroll",
+        ids(
+            "fast",
+            &id,
+            json!({"x":2,"y":1,"direction":"down","amount":20}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "20 scroll notches should not sleep 80ms/notch"
+    );
+
+    call(&s, "key_down", ids("fast", &id, json!({"key":"ctrl+a"})))
+        .await
+        .unwrap();
+    // Releasing an individual key from a held chord succeeds without requiring the full chord.
+    call(&s, "key_up", ids("fast", &id, json!({"key":"a"})))
+        .await
+        .unwrap();
+    call(&s, "key_up", ids("fast", &id, json!({"key":"ctrl"})))
+        .await
+        .unwrap();
+    s.shutdown().await;
 }
 
 #[tokio::test]
@@ -821,7 +976,7 @@ async fn direct_typing_coalesces_consecutive_shift_and_releases_before_unshifted
             (false, 0xffe1),
         ]
     );
-    s.shutdown().await.unwrap();
+    s.shutdown().await;
 }
 
 async fn led_peer(initial_num_lock: bool) -> (u16, Arc<Mutex<Vec<(bool, u32)>>>, JoinHandle<()>) {
@@ -903,7 +1058,7 @@ async fn led_peer(initial_num_lock: bool) -> (u16, Arc<Mutex<Vec<(bool, u32)>>>,
 }
 
 #[tokio::test]
-async fn win_alt_toggles_and_restores_num_lock_and_rejects_unknown_leds_or_non_ascii() {
+async fn win_alt_toggles_and_restores_num_lock_and_status_reports_keyboard_fields() {
     let s = engine();
     let plain = Peer::new().await;
     let plain_id = connect(&s, &plain, "plain").await;
@@ -949,6 +1104,22 @@ async fn win_alt_toggles_and_restores_num_lock_and_rejects_unknown_leds_or_non_a
         .as_str()
         .unwrap()
         .to_owned();
+
+    let kb = call(
+        &s,
+        "status",
+        json!({"session_id":"win","keyboard_fields":["caps_lock","num_lock","ime_mode"]}),
+    )
+    .await
+    .unwrap()
+    .data;
+    assert_eq!(kb["keyboard_state"]["fields"]["caps_lock"]["value"], false);
+    assert_eq!(kb["keyboard_state"]["fields"]["num_lock"]["value"], false);
+    assert_eq!(
+        kb["keyboard_state"]["unresolved_fields"],
+        json!(["ime_mode"])
+    );
+
     assert!(
         call(
             &s,
@@ -963,7 +1134,11 @@ async fn win_alt_toggles_and_restores_num_lock_and_rejects_unknown_leds_or_non_a
     let reply = call(
         &s,
         "type_keys",
-        ids("win", &id, json!({"text":"Ah\n","entry_mode":"win-alt"})),
+        ids(
+            "win",
+            &id,
+            json!({"text":"Ah\n","entry_mode":"win-alt","expect_caps_lock":false}),
+        ),
     )
     .await
     .unwrap();
@@ -1017,7 +1192,7 @@ async fn win_alt_toggles_and_restores_num_lock_and_rejects_unknown_leds_or_non_a
             .data["keyboard_state"]["leds"]["num_lock"],
         false
     );
-    s.shutdown().await.unwrap();
+    s.shutdown().await;
     task.abort();
 
     let s = engine();
@@ -1059,21 +1234,22 @@ async fn win_alt_toggles_and_restores_num_lock_and_rejects_unknown_leds_or_non_a
             (false, 0xffe9),
         ]
     );
-    s.shutdown().await.unwrap();
+    s.shutdown().await;
     task_on.abort();
 }
 
 #[tokio::test]
-async fn connect_auto_binds_unique_matching_profile_and_skips_ambiguous_endpoints() {
+async fn connect_auto_binds_unique_profile_and_tolerates_unrelated_missing_vmx() {
     let dir = tempfile::tempdir().unwrap();
     let vmx = dir.path().join("win11.vmx");
     std::fs::write(&vmx, "").unwrap();
     let peer = Peer::new().await;
     let unique = dir.path().join("unique.toml");
+    // Includes an unrelated profile whose VMX is missing on disk; loading must still succeed.
     std::fs::write(
         &unique,
         format!(
-            "version = 1\n[profiles.win11]\nhost = '127.0.0.1'\nport = {}\nvmx = 'win11.vmx'\nguest_os = 'windows'\nguest_temp_dir = 'C:/Windows/Temp'\nusername_env = 'U'\npassword_env = 'P'\n",
+            "version = 1\n[profiles.win11]\nhost = '127.0.0.1'\nport = {}\nvmx = 'win11.vmx'\nguest_os = 'windows'\nguest_temp_dir = 'C:/Windows/Temp'\nusername_env = 'U'\npassword_env = 'P'\n[profiles.stale]\nhost = '127.0.0.1'\nport = 5999\nvmx = 'missing.vmx'\nguest_os = 'windows'\nguest_temp_dir = 'C:/Windows/Temp'\nusername_env = 'U'\npassword_env = 'P'\n",
             peer.port
         ),
     )
@@ -1093,7 +1269,7 @@ async fn connect_auto_binds_unique_matching_profile_and_skips_ambiguous_endpoint
     assert_eq!(connected.data["guest_profile"], "win11");
     assert_eq!(connected.data["capabilities"]["guest_unicode"], true);
     assert_eq!(connected.data["capabilities"]["guest_ime"], true);
-    service.shutdown().await.unwrap();
+    service.shutdown().await;
 
     let ambiguous = dir.path().join("ambiguous.toml");
     std::fs::write(
@@ -1117,5 +1293,5 @@ async fn connect_auto_binds_unique_matching_profile_and_skips_ambiguous_endpoint
     .await
     .unwrap();
     assert_eq!(connected.data["guest_profile"], Value::Null);
-    service.shutdown().await.unwrap();
+    service.shutdown().await;
 }

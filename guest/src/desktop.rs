@@ -4,71 +4,83 @@ use std::{
     collections::BTreeMap,
     env, fs,
     io::{self, Read, Write},
-    os::unix::fs::{FileTypeExt, MetadataExt},
+    os::unix::fs::FileTypeExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
+
 fn executable(name: &str) -> Option<PathBuf> {
     env::split_paths(&env::var_os("PATH").unwrap_or_default())
         .map(|d| d.join(name))
         .find(|p| p.is_file())
 }
-fn owned_socket(path: &Path, uid: u32) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket() && m.uid() == uid)
+
+fn is_socket(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.file_type().is_socket())
 }
-fn runtime() -> Result<(PathBuf, u32)> {
+
+fn runtime_dir() -> Result<PathBuf> {
     let uid = unsafe { libc::getuid() };
     let dir = env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}")));
-    let meta = fs::symlink_metadata(&dir)?;
     ensure!(
-        dir.is_absolute() && meta.is_dir() && meta.uid() == uid,
+        dir.is_absolute() && dir.is_dir(),
         "invalid runtime directory"
     );
-    Ok((dir, uid))
+    Ok(dir)
 }
+
 fn xauthority() -> Result<Option<PathBuf>> {
-    let Ok((root, uid)) = runtime() else {
+    let Ok(root) = runtime_dir() else {
         return Ok(None);
     };
-    let mut found = None;
-    for item in fs::read_dir(root)? {
-        let path = item?.path();
-        if path
-            .file_name()
-            .is_some_and(|n| n.to_string_lossy().starts_with(".mutter-Xwaylandauth."))
-            && fs::symlink_metadata(&path).is_ok_and(|s| s.is_file() && s.uid() == uid)
-        {
-            ensure!(found.is_none(), "ambiguous X11 authority");
-            found = Some(path);
-        }
-    }
-    Ok(found)
+    let mut matches: Vec<PathBuf> = fs::read_dir(root)?
+        .filter_map(|item| item.ok().map(|e| e.path()))
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(".mutter-Xwaylandauth."))
+                && path.is_file()
+        })
+        .collect();
+    matches.sort();
+    Ok(matches.into_iter().next())
 }
+
 fn wayland(explicit: Option<&str>) -> Result<(PathBuf, String)> {
-    let (dir, uid) = runtime()?;
+    let dir = runtime_dir()?;
     if let Some(name) = explicit {
         ensure!(
-            !name.contains(['/', '\\']) && !name.is_empty() && owned_socket(&dir.join(name), uid),
+            !name.contains(['/', '\\']) && !name.is_empty() && is_socket(&dir.join(name)),
             "invalid Wayland socket"
         );
         return Ok((dir, name.into()));
     }
-    let mut choices = Vec::new();
-    for entry in fs::read_dir(&dir)? {
-        let e = entry?;
-        let name = e.file_name().to_string_lossy().into_owned();
-        if name.starts_with("wayland-") && owned_socket(&e.path(), uid) {
-            choices.push(name);
-        }
+    if let Ok(env_name) = env::var("WAYLAND_DISPLAY")
+        && !env_name.is_empty()
+        && !env_name.contains(['/', '\\'])
+        && is_socket(&dir.join(&env_name))
+    {
+        return Ok((dir, env_name));
     }
-    ensure!(choices.len() == 1, "Wayland socket is missing or ambiguous");
-    Ok((dir, choices.remove(0)))
+    let mut choices: Vec<String> = fs::read_dir(&dir)?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            (name.starts_with("wayland-") && is_socket(&e.path())).then_some(name)
+        })
+        .collect();
+    choices.sort();
+    let first = choices
+        .into_iter()
+        .next()
+        .context("Wayland socket is missing")?;
+    Ok((dir, first))
 }
+
 struct Keeper(Option<Child>);
 impl Drop for Keeper {
     fn drop(&mut self) {
@@ -78,6 +90,7 @@ impl Drop for Keeper {
         }
     }
 }
+
 fn transfer_before<T: Send + 'static>(
     deadline: Instant,
     task: impl FnOnce() -> io::Result<T> + Send + 'static,

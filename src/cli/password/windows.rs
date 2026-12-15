@@ -1,27 +1,18 @@
 use std::{fs::File, io, os::windows::io::AsRawHandle, ptr};
 use windows_sys::Win32::System::Console::{
-    ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_VIRTUAL_TERMINAL_INPUT,
-    GetConsoleMode, ReadConsoleW, SetConsoleMode,
+    ENABLE_ECHO_INPUT, GetConsoleMode, ReadConsoleW, SetConsoleMode,
 };
 
 pub(super) const INPUT: &str = "CONIN$";
 pub(super) const OUTPUT: &str = "CONOUT$";
 pub(super) type Mode = u32;
 
-pub(super) fn interrupt() -> io::Result<()> {
-    std::process::exit(windows_sys::Win32::Foundation::STATUS_CONTROL_C_EXIT)
-}
-
-pub(super) fn hide_input(input: &File) -> io::Result<Mode> {
+pub(super) fn hide_echo(input: &File) -> io::Result<Mode> {
     let mut original = 0;
     if unsafe { GetConsoleMode(input.as_raw_handle(), &mut original) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    let flags = ENABLE_ECHO_INPUT
-        | ENABLE_LINE_INPUT
-        | ENABLE_PROCESSED_INPUT
-        | ENABLE_VIRTUAL_TERMINAL_INPUT;
-    set_mode(input, &(original & !flags))?;
+    set_mode(input, &(original & !ENABLE_ECHO_INPUT))?;
     Ok(original)
 }
 
@@ -32,37 +23,40 @@ pub(super) fn set_mode(input: &File, mode: &Mode) -> io::Result<()> {
     Ok(())
 }
 
-fn read_unit(input: &File) -> io::Result<Option<u16>> {
-    let mut unit = 0u16;
-    let mut count = 0;
-    if unsafe {
-        ReadConsoleW(
-            input.as_raw_handle(),
-            (&mut unit as *mut u16).cast(),
-            1,
-            &mut count,
-            ptr::null(),
-        )
-    } == 0
+pub(super) fn read_line(input: &File) -> io::Result<String> {
+    let mut units = Vec::new();
+    let mut chunk = [0u16; 256];
+    loop {
+        let mut count = 0u32;
+        if unsafe {
+            ReadConsoleW(
+                input.as_raw_handle(),
+                chunk.as_mut_ptr().cast(),
+                chunk.len() as u32,
+                &mut count,
+                ptr::null(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if count == 0 {
+            if units.is_empty() {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            break;
+        }
+        let slice = &chunk[..count as usize];
+        units.extend_from_slice(slice);
+        if slice.contains(&(b'\n' as u16)) || slice.contains(&(b'\r' as u16)) {
+            break;
+        }
+    }
+    while units
+        .last()
+        .is_some_and(|&u| u == b'\n' as u16 || u == b'\r' as u16)
     {
-        return Err(io::Error::last_os_error());
+        units.pop();
     }
-    Ok((count != 0).then_some(unit))
-}
-
-pub(super) fn read_char(input: &File) -> io::Result<Option<char>> {
-    let Some(first) = read_unit(input)? else {
-        return Ok(None);
-    };
-    if (0xd800..=0xdbff).contains(&first) {
-        let units = std::iter::once(first).chain(read_unit(input)?);
-        let c = char::decode_utf16(units)
-            .next()
-            .unwrap()
-            .unwrap_or(char::REPLACEMENT_CHARACTER);
-        return Ok(Some(c));
-    }
-    Ok(Some(
-        char::from_u32(first.into()).unwrap_or(char::REPLACEMENT_CHARACTER),
-    ))
+    String::from_utf16(&units).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }

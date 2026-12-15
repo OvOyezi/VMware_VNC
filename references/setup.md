@@ -31,10 +31,10 @@
 | `VNC_URL` | 也可指定 `vnc://`、`vnc+tls://`、`ws://` 或 `wss://` 地址 |
 | `VNC_TLS_CA_FILE` | 额外信任的 PEM 证书文件，限当前连接器 |
 | `VNC_PASSWORD_ENV` | 默认读取 `VNC_PASSWORD` |
-| `VNC_TIMEOUT`、`VNC_ACTION_TIMEOUT` | 网络等待默认 15 秒。同会话的普通操作最多排队 20 秒，开始执行后另有 20 秒。画面条件等待使用调用指定的采样期限。 |
+| `VNC_TIMEOUT`、`VNC_ACTION_TIMEOUT` | 网络等待默认 15 秒，单次操作默认 20 秒（上限 600 秒）。画面条件等待使用调用指定的采样期限。 |
 | `VNC_SCREENSHOT_MODE` | `auto` 先尝试刷新，必要时使用共享短连接。另有 `refresh` 和 `fresh` |
 | `VNC_ENCODING` | `auto` 协商无损编码。可指定 `raw`、`hextile`、`tight`、`zrle` |
-| `VNC_MAX_SESSIONS`、`VNC_MAX_PENDING` | 4 个桌面，每个会话 16 个未完成调用 |
+| `VNC_MAX_SESSIONS`、`VNC_MAX_PENDING` | 4 个桌面（上限 64），每个会话 16 个未完成调用（上限 256） |
 | `VNC_IDLE_TIMEOUT` | 空闲 300 秒回收，0 关闭自动回收 |
 | `VNC_PROFILES_FILE` | 可选 TOML 路径。空字符串关闭发现。Windows 默认查找 `%LOCALAPPDATA%\vmware-vnc\profiles.toml` |
 | `VNC_VMRUN_PATH` | 官方 vmrun 可执行文件的可选路径，仅来宾通道使用 |
@@ -56,7 +56,7 @@ username_env = "DESKTOP_GUEST_USER"
 password_env = "DESKTOP_GUEST_PASSWORD"
 ```
 
-在 Windows 宿主上也可用 `windows_credential_target` 指定已有的凭据管理器条目，取代用户名和密码环境变量。VMX 加密口令可单独指定 `vm_password_env`。配置公开列表只显示绑定端点、系统和凭据类型。若 `profiles.toml` 中存在唯一匹配目标 `host` 与 `port` 的条目，未显式传入 `profile` 时也会自动绑定。Linux x86_64 来宾可选择 `clipboard_backend = "x11"` 或 `"wayland"`，并按会话设置 `display`、`xauthority` 或 `wayland_display`；来宾需要相应的剪贴板工具。Windows 来宾助手支持 Unicode 剪贴板粘贴（`--method guest`）、`SendInput` 直接注入 Unicode（`--method guest-unicode`，不占用剪贴板，遇到提权窗口被 UIPI 拦截时改用 `guest`）及前台窗口 IME 状态查询/切换。纯 VNC 连接 Windows 需绕过中文输入法输入 ASCII 时，可使用 `type-keys --entry-mode win-alt`。
+在 Windows 宿主上也可用 `windows_credential_target` 指定已有的凭据管理器条目，取代用户名和密码环境变量。VMX 加密口令可单独指定 `vm_password_env`。配置公开列表只显示绑定端点、系统和凭据类型。若 `profiles.toml` 中存在唯一匹配目标 `host` 与 `port` 且 `.vmx` 存在的条目，未显式传入 `profile` 时也会自动绑定。Linux x86_64 来宾可选择 `clipboard_backend = "x11"` 或 `"wayland"`，并按会话设置 `display`、`xauthority` 或 `wayland_display`；来宾需要相应的剪贴板工具。Windows 来宾助手支持 Unicode 剪贴板粘贴（`--method guest`，可选 `--focus X Y`）、`SendInput` 直接注入 Unicode（`--method guest-unicode`，不占用剪贴板，遇到提权窗口被 UIPI 拦截时改用 `guest`）及前台窗口 IME 状态查询/切换（`status --keyboard-field ime_mode` / `type-keys --ime-mode`）。纯 VNC 连接 Windows 需绕过中文输入法输入 ASCII 时，可使用 `type-keys --entry-mode win-alt`。来宾助手按版本指纹部署至来宾临时目录，同版本后续调用直接复用。
 
 ## CLI 示例
 
@@ -76,6 +76,6 @@ CLI 在画面条件超时时返回退出码 3，同时输出最后一次有效�
 .\vmware-vnc.exe click-if-matches 730 425 --host 127.0.0.1 --port 5900 --reference-file button.png --region 700 400 140 54
 ```
 
-返回的 `click_sent` 表示是否发送点击。先比对目标，匹配后移动指针，再比对悬停后的画面。若第二次比对发现变化，`pointer_positioned` 为真，`click_sent` 为假。区域变化时退出码为 3，网络、坐标或参考图错误时返回常规错误。使用 CLI 时，由调用方保证文件来自同一桌面和同一区域。MCP 的参考标识则与当前连接绑定。画面在最后采样与来宾处理鼠标事件之间仍可能变化。
+返回的 `click_sent` 表示是否发送点击。默认先比对目标区域，匹配后立即发送点击（避免正常按钮悬停高亮导致误拒）；如需移入指针后再二次比对，可显式加上 `--verify-after-move`（或通过 `--pixel-threshold` 设置像素容差）。区域变化时退出码为 3，网络、坐标或参考图错误时返回常规错误。使用 CLI 时，由调用方保证文件来自同一桌面和同一区域。MCP 的参考标识则与当前连接绑定。画面在最后采样与来宾处理鼠标事件之间仍可能变化。
 
 输出文件的 `saved_sha256` 是编码后文件内容的 SHA-256。使用 `inspect --unique --output-dir <目录>` 可以为每次采样独立发布整组图像，适合并发调用和保留多帧。复用固定目录时，以本次响应的 `saved` 清单选择图像。

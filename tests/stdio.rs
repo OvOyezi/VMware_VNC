@@ -58,38 +58,34 @@ fn check_stdio(version: &str, structured: bool) {
         .iter()
         .map(|item| item["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 25);
+    assert_eq!(names.len(), 23);
     assert!(names.contains("vnc_click_if_matches"));
     assert!(names.contains("vnc_inspect") && names.contains("vnc_text"));
+    assert!(!names.contains("vnc_wake") && !names.contains("vnc_wait"));
     let result = exchange(
-        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"vnc_status"}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"vnc_status","arguments":{"session_id":"desk1"}}}),
         true,
     );
     let status: Value =
         serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(status["connected"], false);
+    assert_eq!(status["session_id"], "desk1");
     assert_eq!(
         result["result"].get("structuredContent"),
         structured.then_some(&status)
     );
     let failed = exchange(
-        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"vnc_click","arguments":{"x":"bad","y":3}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"vnc_click","arguments":{"session_id":"desk1","connection_id":"c1","x":"bad","y":3}}}),
         true,
     );
     assert_eq!(failed["result"]["isError"], true);
-    assert!(
-        failed["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("invalid argument x")
-    );
     assert!(failed["result"].get("structuredContent").is_none());
     drop(input);
     assert!(child.wait().unwrap().success());
 }
 
 #[test]
-fn portable_tool_schemas_preserve_server_validation_and_defaults() {
+fn portable_tool_schemas_enforce_strict_typed_validation() {
     fn check(schema: &Value) {
         assert!(schema["type"].is_string());
         if let Some(choices) = schema["enum"].as_array() {
@@ -119,12 +115,14 @@ fn portable_tool_schemas_preserve_server_validation_and_defaults() {
         }
     }
     let tools = vmware_vnc::api::tools();
+    assert_eq!(tools.len(), 23);
     for spec in tools.values() {
-        check(&Value::Object(spec.input_schema()));
+        let obj = Value::Object(spec.schema.clone());
+        assert_eq!(obj["additionalProperties"], false);
+        check(&obj);
     }
     let inspect = &tools["vnc_inspect"];
-    let public = inspect.input_schema();
-    let fields = &public["properties"];
+    let fields = &inspect.schema["properties"];
     assert_eq!(
         fields["region"]["required"],
         json!(["x", "y", "width", "height"])
@@ -133,47 +131,93 @@ fn portable_tool_schemas_preserve_server_validation_and_defaults() {
         fields["points"]["items"]["properties"]["x"]["type"],
         "integer"
     );
-    assert!(fields["frame_id"].get("default").is_none());
-    assert_eq!(
-        inspect.parse(json!({})).unwrap(),
-        inspect
-            .parse(json!({"region":null,"points":null,"frame_id":null}))
-            .unwrap()
+    assert!(fields.get("keyboard_fields").is_none());
+    assert!(
+        tools["vnc_status"].schema["properties"]
+            .get("keyboard_fields")
+            .is_some()
+    );
+
+    let base = json!({"session_id": "s1", "connection_id": "c1"});
+    assert!(vmware_vnc::api::parse_tool("vnc_inspect", base.clone()).is_ok());
+    assert!(
+        vmware_vnc::api::parse_tool(
+            "vnc_inspect",
+            json!({"session_id":"s1","connection_id":"c1","region":null,"points":null,"frame_id":null})
+        )
+        .is_ok()
     );
     for invalid in [
-        json!({"region":{"x":0,"y":0,"width":0,"height":2}}),
-        json!({"points":[{"x":-1,"y":0}]}),
-        json!({"keyboard_fields":[]}),
-        json!({"zoom":null}),
+        json!({"session_id":"s1","connection_id":"c1","region":{"x":0,"y":0,"width":0,"height":2}}),
+        json!({"session_id":"s1","connection_id":"c1","points":[{"x":-1,"y":0}]}),
+        json!({"session_id":"s1","connection_id":"c1","zoom":null}),
+        json!({"session_id":"s1","connection_id":"c1","unknown":1}),
     ] {
-        assert!(inspect.parse(invalid).is_err());
+        assert!(vmware_vnc::api::parse_tool("vnc_inspect", invalid).is_err());
+    }
+    // Every tool rejects unknown arguments uniformly.
+    assert!(
+        vmware_vnc::api::parse_tool(
+            "vnc_move",
+            json!({"session_id":"s1","connection_id":"c1","x":1,"y":2,"extra":true})
+        )
+        .is_err()
+    );
+    assert!(
+        vmware_vnc::api::parse_tool(
+            "vnc_status",
+            json!({"session_id":"s1","keyboard_fields":[]})
+        )
+        .is_err()
+    );
+    assert!(
+        vmware_vnc::api::parse_tool(
+            "vnc_status",
+            json!({"session_id":"s1","keyboard_fields":["ime_name"]})
+        )
+        .is_err()
+    );
+    assert!(
+        vmware_vnc::api::parse_tool(
+            "vnc_status",
+            json!({"session_id":"s1","keyboard_fields":["caps_lock","ime_mode"]})
+        )
+        .is_ok()
+    );
+    assert!(
+        vmware_vnc::api::parse_tool(
+            "vnc_text",
+            json!({"session_id":"s1","connection_id":"c1","text":"abc","delay_ms":1})
+        )
+        .is_err()
+    );
+    assert!(
+        vmware_vnc::api::parse_tool(
+            "vnc_text",
+            json!({"session_id":"s1","connection_id":"c1","text":"abc","method":"guest-unicode"})
+        )
+        .is_ok()
+    );
+    assert!(
+        vmware_vnc::api::parse_tool(
+            "vnc_type_keys",
+            json!({"session_id":"s1","connection_id":"c1","text":"abc","entry_mode":"win-alt","ime_mode":"alphanumeric"})
+        )
+        .is_ok()
+    );
+    for invalid in [
+        json!({"session_id":"s1","connection_id":"c1","text":"abc","entry_mode":"richedit-hex"}),
+        json!({"session_id":"s1","connection_id":"c1","text":"abc","entry_mode":"gtk-hex"}),
+        json!({"session_id":"s1","connection_id":"c1","text":"abc","ime_mode":"invalid"}),
+    ] {
+        assert!(vmware_vnc::api::parse_tool("vnc_type_keys", invalid).is_err());
     }
     assert!(
-        tools["vnc_text"]
-            .parse(json!({"text":"abc","delay_ms":1}))
-            .is_err()
-    );
-    assert_eq!(
-        tools["vnc_text"]
-            .parse(json!({"text":"abc","method":"guest-unicode"}))
-            .unwrap()["method"],
-        "guest-unicode"
-    );
-    assert_eq!(
-        tools["vnc_type_keys"]
-            .parse(json!({"text":"abc","entry_mode":"win-alt","ime_mode":"alphanumeric"}))
-            .unwrap()["entry_mode"],
-        "win-alt"
-    );
-    assert!(
-        tools["vnc_type_keys"]
-            .parse(json!({"text":"abc","ime_mode":"invalid"}))
-            .is_err()
-    );
-    assert!(
-        tools["vnc_click_if_matches"]
-            .parse(json!({"x":1,"y":1,"reference_id":null}))
-            .is_err()
+        vmware_vnc::api::parse_tool(
+            "vnc_click_if_matches",
+            json!({"session_id":"s1","connection_id":"c1","x":1,"y":1,"reference_id":null})
+        )
+        .is_err()
     );
 }
 

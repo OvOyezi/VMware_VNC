@@ -51,13 +51,13 @@ pub async fn open(endpoint: &Endpoint, ca: Option<&Path>) -> Result<Socket> {
         .unwrap()
         .as_str()
         .into_client_request()
-        .map_err(|_| anyhow::anyhow!("invalid WebSocket request"))?;
+        .context("invalid WebSocket request")?;
     request
         .headers_mut()
         .insert("Sec-WebSocket-Protocol", "binary".parse()?);
     let (ws, response) = client_async(request, stream)
         .await
-        .map_err(|_| anyhow::anyhow!("WebSocket handshake failed"))?;
+        .context("WebSocket handshake failed")?;
     if let Some(protocol) = response.headers().get("Sec-WebSocket-Protocol") {
         ensure!(protocol == "binary", "unsupported WebSocket subprotocol");
     }

@@ -3,7 +3,7 @@ use crate::{
     clipboard::{Clipboard, LIMIT},
     codec::{Decoder, bytes},
     config::{Config, Endpoint},
-    frame::{Coverage, Frame, Rect, Surface},
+    frame::{Coverage, Frame, Rect, Surface, push_dirty},
     transport::{self, Socket},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -11,42 +11,68 @@ use des::{
     Des,
     cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray},
 };
-use futures_util::FutureExt;
 use parking_lot::Mutex;
-use serde_json::{Value, json};
+use serde::Serialize;
 use std::{
-    collections::VecDeque,
     pin::Pin,
     sync::{
-        Arc, Weak,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
     task::{Context as Task, Poll},
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, ReadBuf, WriteHalf},
-    sync::{Mutex as AsyncMutex, oneshot, watch},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf, WriteHalf},
+    sync::{mpsc, oneshot, watch},
     task::JoinHandle,
     time::timeout,
 };
 
-type Writer = AsyncMutex<WriteHalf<Socket>>;
 pub type State = Arc<Mutex<Live>>;
 const LED_VM: i32 = 0x574d5668;
 const EXT_CLIP: i32 = 0xc0a1e5ceu32 as i32;
+const MAX_PENDING_REPLIES: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Leds {
+    pub source: &'static str,
+    pub caps_lock: Option<bool>,
+    pub num_lock: Option<bool>,
+    pub scroll_lock: Option<bool>,
+}
+
+impl Leds {
+    pub fn field(&self, name: &str) -> Option<bool> {
+        match name {
+            "caps_lock" => self.caps_lock,
+            "num_lock" => self.num_lock,
+            "scroll_lock" => self.scroll_lock,
+            _ => None,
+        }
+    }
+
+    pub fn clear_field(&mut self, name: &str) {
+        match name {
+            "caps_lock" => self.caps_lock = None,
+            "num_lock" => self.num_lock = None,
+            "scroll_lock" => self.scroll_lock = None,
+            _ => {}
+        }
+    }
+}
 
 struct PendingCapture {
     coverage: Coverage,
     fence_token: Option<[u8; 8]>,
     changes: Vec<Rect>,
-    reply: oneshot::Sender<(Frame, u64)>,
+    reply: oneshot::Sender<Result<(Frame, u64)>>,
 }
 
 pub struct Live {
     pub desktop: Rect,
     pub frame: Option<Frame>,
-    pub leds: Option<Value>,
+    pub leds: Option<Leds>,
     pub clipboard: Clipboard,
     pub fence: bool,
     pub continuous: bool,
@@ -56,11 +82,35 @@ pub struct Live {
     fence_seq: u64,
     pub resizes: u64,
 }
+
+struct WriteOp {
+    data: Vec<u8>,
+    offer: Option<u64>,
+    ack: Option<oneshot::Sender<Result<()>>>,
+}
+
+struct ProtocolReply {
+    data: Vec<u8>,
+    offer: Option<u64>,
+    block_after: bool,
+}
+
+impl ProtocolReply {
+    fn packet(data: Vec<u8>) -> Self {
+        Self {
+            data,
+            offer: None,
+            block_after: false,
+        }
+    }
+}
+
 struct ConnectionState {
     live: State,
     events: watch::Sender<()>,
     failure: Option<String>,
 }
+
 impl ConnectionState {
     fn new(desktop: Rect) -> (Self, watch::Receiver<()>) {
         let live = Arc::new(Mutex::new(Live {
@@ -90,17 +140,18 @@ impl ConnectionState {
     async fn run<R: AsyncRead + Unpin>(
         mut self,
         read: R,
-        writer: Arc<Writer>,
+        writer: mpsc::Sender<WriteOp>,
+        write_failed: watch::Receiver<Option<String>>,
         surface: Surface,
         layout: crate::pixel::Layout,
         scope: Option<Rect>,
-        budget: Duration,
     ) {
-        let result = receive(read, &writer, &self, surface, layout, scope, budget).await;
+        let result = receive(read, &writer, write_failed, &self, surface, layout, scope).await;
         self.failure = result.err().map(|e| e.to_string());
         drop(self);
     }
 }
+
 impl Drop for ConnectionState {
     fn drop(&mut self) {
         let mut live = self.live.lock();
@@ -114,10 +165,57 @@ impl Drop for ConnectionState {
         self.events.send_replace(());
     }
 }
+
+async fn run_writer(
+    mut tx: WriteHalf<Socket>,
+    mut rx: mpsc::Receiver<WriteOp>,
+    live: State,
+    events: watch::Sender<()>,
+    budget: Duration,
+    failed: watch::Sender<Option<String>>,
+) {
+    while let Some(op) = rx.recv().await {
+        let result = timeout(budget, async {
+            tx.write_all(&op.data).await?;
+            tx.flush().await
+        })
+        .await;
+        match result {
+            Ok(Ok(())) => {
+                if let Some(id) = op.offer {
+                    live.lock().clipboard.delivered_offer = Some(id);
+                    events.send_replace(());
+                }
+                if let Some(ack) = op.ack {
+                    let _ = ack.send(Ok(()));
+                }
+            }
+            Ok(Err(err)) => {
+                let msg = err.to_string();
+                if let Some(ack) = op.ack {
+                    let _ = ack.send(Err(anyhow::anyhow!(msg.clone())));
+                }
+                let _ = failed.send(Some(msg));
+                break;
+            }
+            Err(_) => {
+                let msg = "RFB protocol write timed out".to_owned();
+                if let Some(ack) = op.ack {
+                    let _ = ack.send(Err(anyhow::anyhow!(msg.clone())));
+                }
+                let _ = failed.send(Some(msg));
+                break;
+            }
+        }
+    }
+    let _ = timeout(budget.min(Duration::from_secs(1)), tx.shutdown()).await;
+}
+
 struct Counted<R> {
     io: R,
     bytes: Arc<AtomicU64>,
 }
+
 impl<R: AsyncRead + Unpin> AsyncRead for Counted<R> {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -133,16 +231,8 @@ impl<R: AsyncRead + Unpin> AsyncRead for Counted<R> {
         res
     }
 }
-pub struct Link {
-    pub name: String,
-    pub state: State,
-    writer: Weak<Writer>,
-    updates: watch::Receiver<()>,
-    reader: Option<JoinHandle<()>>,
-    timeout: Duration,
-    pub bytes: Arc<AtomicU64>,
-}
-impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Counted<W> {
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for Counted<W> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Task<'_>,
@@ -157,10 +247,25 @@ impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Counted<W> {
         Pin::new(&mut self.io).poll_shutdown(cx)
     }
 }
+
+pub struct Link {
+    pub name: String,
+    pub state: State,
+    writer: Option<mpsc::Sender<WriteOp>>,
+    updates: watch::Receiver<()>,
+    reader: Option<JoinHandle<()>>,
+    writer_task: Option<JoinHandle<()>>,
+    pub bytes: Arc<AtomicU64>,
+}
+
 impl Drop for Link {
     fn drop(&mut self) {
+        self.writer.take();
         if let Some(reader) = &self.reader {
             reader.abort();
+        }
+        if let Some(writer) = &self.writer_task {
+            writer.abort();
         }
     }
 }
@@ -212,12 +317,12 @@ async fn handshake(
         1 => {}
         2 => {
             let cipher = Des::new_from_slice(password.key()?)?;
-            let mut challenge = zeroize::Zeroizing::new([0; 16]);
-            socket.read_exact(&mut *challenge).await?;
+            let mut challenge = [0u8; 16];
+            socket.read_exact(&mut challenge).await?;
             for block in challenge.chunks_exact_mut(8) {
                 cipher.encrypt_block(GenericArray::from_mut_slice(block));
             }
-            socket.write_all(&*challenge).await?;
+            socket.write_all(&challenge).await?;
             socket.flush().await?;
         }
         _ => bail!("unsupported RFB authentication"),
@@ -238,12 +343,12 @@ async fn handshake(
     setup.extend(format);
     let mut formats: Vec<i32> = match encoding {
         "auto" => vec![16, 7, 5, 1, 0],
-        "zrle" => vec![16, 0],
-        "tight" => vec![7, 0],
-        "hextile" => vec![5, 0],
+        "zrle" => vec![16, 1, 0],
+        "tight" => vec![7, 1, 0],
+        "hextile" => vec![5, 1, 0],
         _ => vec![0],
     };
-    formats.extend([-223, -224, -239, -232, EXT_CLIP, -312, -313, LED_VM, -261]);
+    formats.extend([-223, -224, -239, -232, EXT_CLIP, -312, LED_VM, -261]);
     setup.extend([2, 0]);
     setup.extend((formats.len() as u16).to_be_bytes());
     for f in formats {
@@ -253,6 +358,7 @@ async fn handshake(
     socket.flush().await?;
     Ok((name, Rect::full(width.into(), height.into()), layout))
 }
+
 fn request_packet(area: Rect, incremental: bool) -> [u8; 10] {
     let mut packet = [3, u8::from(incremental), 0, 0, 0, 0, 0, 0, 0, 0];
     packet[2..4].copy_from_slice(&(area.x as u16).to_be_bytes());
@@ -261,9 +367,11 @@ fn request_packet(area: Rect, incremental: bool) -> [u8; 10] {
     packet[8..10].copy_from_slice(&(area.height as u16).to_be_bytes());
     packet
 }
+
 fn request(area: Rect) -> Vec<u8> {
     request_packet(area, false).to_vec()
 }
+
 fn incremental_fence_request(area: Rect, token: &[u8; 8]) -> [u8; 27] {
     let mut packet = [0u8; 27];
     packet[..10].copy_from_slice(&request_packet(area, true));
@@ -274,25 +382,29 @@ fn incremental_fence_request(area: Rect, token: &[u8; 8]) -> [u8; 27] {
     packet[19..27].copy_from_slice(token);
     packet
 }
-async fn send(writer: &Writer, data: &[u8]) -> Result<()> {
-    let mut io = writer.lock().await;
-    io.write_all(data).await?;
-    io.flush().await?;
-    Ok(())
-}
+
 impl Link {
-    pub async fn open(endpoint: &Endpoint, password: &VncAuth, cfg: &Config) -> Result<Self> {
-        Ok(Self::initialize(endpoint, password, cfg, None, false)
-            .await?
-            .0)
+    pub async fn open(
+        endpoint: &Endpoint,
+        password: &VncAuth,
+        cfg: &Config,
+        fetch_initial_frame: bool,
+    ) -> Result<Self> {
+        Ok(
+            Self::initialize(endpoint, password, cfg, None, fetch_initial_frame, false)
+                .await?
+                .0,
+        )
     }
+
     pub async fn snapshot(
         endpoint: &Endpoint,
         password: &VncAuth,
         cfg: &Config,
         region: Option<Rect>,
     ) -> Result<(Frame, u64)> {
-        let (mut link, frame) = Self::initialize(endpoint, password, cfg, region, true).await?;
+        let (mut link, frame) =
+            Self::initialize(endpoint, password, cfg, region, true, true).await?;
         let received = link.bytes.load(Ordering::Relaxed);
         link.close().await;
         Ok((
@@ -300,11 +412,13 @@ impl Link {
             received,
         ))
     }
+
     async fn initialize(
         endpoint: &Endpoint,
         password: &VncAuth,
         cfg: &Config,
         scope: Option<Rect>,
+        fetch_initial_frame: bool,
         require_frame: bool,
     ) -> Result<(Self, Option<Frame>)> {
         let count = Arc::new(AtomicU64::new(0));
@@ -328,53 +442,79 @@ impl Link {
         }
         let (connection, updates) = ConnectionState::new(desktop);
         let state = connection.live.clone();
+        let events = connection.events.clone();
         let (rx, tx) = tokio::io::split(socket);
-        let writer = Arc::new(AsyncMutex::new(tx));
-        let output = Arc::downgrade(&writer);
-        let budget = cfg.timeout;
+        let (writer_tx, writer_rx) = mpsc::channel(MAX_PENDING_REPLIES);
+        let (failed_tx, failed_rx) = watch::channel(None);
+        let writer_task = tokio::spawn(run_writer(
+            tx,
+            writer_rx,
+            state.clone(),
+            events,
+            cfg.timeout,
+            failed_tx,
+        ));
         let reader = tokio::spawn(connection.run(
             BufReader::with_capacity(128 * 1024, rx),
-            writer,
+            writer_tx.clone(),
+            failed_rx,
             surface,
             layout,
             scope,
-            budget,
         ));
         let link = Self {
             name,
             state,
-            writer: output,
+            writer: Some(writer_tx),
             updates,
             reader: Some(reader),
-            timeout: budget,
+            writer_task: Some(writer_task),
             bytes: count,
         };
-        let frame = if desktop.area() > 0 || require_frame {
-            match link.capture(scope, cfg.timeout).await {
-                Ok((frame, _)) => Some(frame),
-                Err(e) if require_frame || !link.state.lock().connected => return Err(e),
-                Err(_) => None,
+        let frame = if fetch_initial_frame {
+            if desktop.area() > 0 || require_frame {
+                match link.capture(scope, cfg.timeout).await {
+                    Ok((frame, _)) => Some(frame),
+                    Err(e) if require_frame || !link.state.lock().connected => return Err(e),
+                    Err(_) => None,
+                }
+            } else {
+                link.send(&request(Rect::full(1, 1))).await?;
+                None
             }
         } else {
-            link.send(&request(Rect::full(1, 1))).await?;
             None
         };
         Ok((link, frame))
     }
+
     pub async fn send(&self, data: &[u8]) -> Result<()> {
-        let writer = self.writer.upgrade().context("RFB stream closed")?;
-        send(&writer, data).await
+        let writer = self.writer.as_ref().context("RFB stream closed")?;
+        let (ack_tx, ack_rx) = oneshot::channel();
+        writer
+            .send(WriteOp {
+                data: data.to_vec(),
+                offer: None,
+                ack: Some(ack_tx),
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("RFB stream closed"))?;
+        ack_rx
+            .await
+            .map_err(|_| anyhow::anyhow!("RFB stream closed"))?
     }
+
     pub async fn close(&mut self) {
-        let writer = self.writer.upgrade();
         if let Some(reader) = self.reader.take() {
             reader.abort();
             let _ = reader.await;
         }
-        if let Some(writer) = writer {
-            let _ = timeout(self.timeout, async { writer.lock().await.shutdown().await }).await;
+        self.writer.take();
+        if let Some(writer_task) = self.writer_task.take() {
+            let _ = writer_task.await;
         }
     }
+
     pub async fn capture(&self, region: Option<Rect>, duration: Duration) -> Result<(Frame, u64)> {
         let mut events = self.updates.clone();
         events.borrow_and_update();
@@ -428,10 +568,13 @@ impl Link {
             loop {
                 tokio::select! {
                     biased;
-                    result = &mut reply => return result.map_err(|_| {
-                        let live = self.state.lock();
-                        anyhow::anyhow!("{}", live.failure.as_deref().unwrap_or("RFB stream closed"))
-                    }),
+                    result = &mut reply => match result {
+                        Ok(outcome) => return outcome,
+                        Err(_) => {
+                            let live = self.state.lock();
+                            bail!("{}", live.failure.as_deref().unwrap_or("RFB stream closed"));
+                        }
+                    },
                     update = events.changed() => {
                         update.context("RFB stream closed")?;
                         let live = self.state.lock();
@@ -445,11 +588,13 @@ impl Link {
         .await
         .context("timed out waiting for a complete framebuffer update")?
     }
+
     pub async fn set_clipboard(&self, text: &str) -> Result<(&'static str, Option<u64>)> {
         let (data, encoding, deferred) = self.state.lock().clipboard.set(text)?;
         self.send(&data).await?;
         Ok((encoding, deferred))
     }
+
     pub async fn await_clipboard(&self, epoch: u64, duration: Duration) -> Result<bool> {
         let mut rx = self.updates.clone();
         rx.borrow_and_update();
@@ -468,6 +613,7 @@ impl Link {
         .await
         .unwrap_or(Ok(false))
     }
+
     pub async fn await_led(&self, field: &str, expected: bool, duration: Duration) -> Result<bool> {
         let mut rx = self.updates.clone();
         rx.borrow_and_update();
@@ -479,10 +625,10 @@ impl Link {
                 let can_probe = {
                     let s = self.state.lock();
                     ensure!(s.connected, "connection closed while waiting for LED state");
-                    if s.leds.as_ref().and_then(|v| v[field].as_bool()) == Some(expected) {
+                    if s.leds.as_ref().and_then(|v| v.field(field)) == Some(expected) {
                         return Ok::<_, anyhow::Error>(true);
                     }
-                    s.capture.is_none()
+                    s.capture.as_ref().is_none_or(|c| c.reply.is_closed())
                 };
                 tokio::select! {
                     biased;
@@ -499,30 +645,6 @@ impl Link {
         .unwrap_or(Ok(false))
     }
 }
-struct ProtocolReply {
-    data: Vec<u8>,
-    offer: Option<u64>,
-    block_after: bool,
-}
-impl ProtocolReply {
-    fn packet(data: Vec<u8>) -> Self {
-        Self {
-            data,
-            offer: None,
-            block_after: false,
-        }
-    }
-    async fn write(self, writer: &Writer, connection: &ConnectionState) -> Result<()> {
-        send(writer, &self.data).await?;
-        if let Some(id) = self.offer {
-            connection.live.lock().clipboard.delivered_offer = Some(id);
-            connection.events.send_replace(());
-        }
-        Ok(())
-    }
-}
-
-const MAX_PENDING_REPLIES: usize = 8;
 
 #[cfg(test)]
 #[path = "rfb_tests.rs"]
@@ -530,53 +652,56 @@ mod tests;
 
 async fn receive<R: AsyncRead + Unpin>(
     mut r: R,
-    writer: &Writer,
+    writer: &mpsc::Sender<WriteOp>,
+    mut write_failed: watch::Receiver<Option<String>>,
     connection: &ConnectionState,
     mut surface: Surface,
     layout: crate::pixel::Layout,
     scope: Option<Rect>,
-    budget: Duration,
 ) -> Result<()> {
     let mut decoder = Decoder::new(layout);
-    let mut writes: VecDeque<Pin<Box<tokio::time::Timeout<_>>>> = VecDeque::new();
     loop {
-        let next = read_message(
-            &mut r,
-            &connection.live,
-            &mut surface,
-            &mut decoder,
-            layout,
-            scope,
-        );
-        tokio::pin!(next);
-        let reply = loop {
-            let has_capacity = writes.len() < MAX_PENDING_REPLIES;
-            let Some(first) = writes.front_mut() else {
-                break next.await?;
+        if let Some(err) = write_failed.borrow().clone() {
+            bail!("{err}");
+        }
+        let reply = tokio::select! {
+            biased;
+            changed = write_failed.changed() => {
+                if let Some(err) = write_failed.borrow().clone() {
+                    bail!("{err}");
+                }
+                changed.context("RFB writer stopped")?;
+                continue;
+            }
+            msg = read_message(&mut r, &connection.live, &mut surface, &mut decoder, layout, scope) => msg?,
+        };
+        if let Some(reply) = reply {
+            let (ack_tx, ack_rx) = if reply.block_after {
+                let (tx, rx) = oneshot::channel();
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
+            let op = WriteOp {
+                data: reply.data,
+                offer: reply.offer,
+                ack: ack_tx,
             };
             tokio::select! {
                 biased;
-                done = first => {
-                    done.context("RFB protocol write timed out")??;
-                    writes.pop_front();
+                _ = write_failed.changed() => {
+                    if let Some(err) = write_failed.borrow().clone() {
+                        bail!("{err}");
+                    }
                 }
-                reply = &mut next, if has_capacity => break reply?,
-            }
-        };
-        if let Some(reply) = reply {
-            let block_after = reply.block_after;
-            let mut write = Box::pin(timeout(budget, reply.write(writer, connection)));
-            if writes.is_empty()
-                && let Some(done) = write.as_mut().now_or_never()
-            {
-                done.context("RFB protocol write timed out")??;
-            } else {
-                writes.push_back(write);
-            }
-            if block_after {
-                while let Some(write) = writes.pop_front() {
-                    write.await.context("RFB protocol write timed out")??;
+                sent = writer.send(op) => {
+                    sent.map_err(|_| anyhow::anyhow!("RFB writer closed"))?;
                 }
+            }
+            if let Some(ack_rx) = ack_rx {
+                ack_rx
+                    .await
+                    .map_err(|_| anyhow::anyhow!("RFB writer closed"))??;
             }
         }
         connection.events.send_replace(());
@@ -638,9 +763,12 @@ async fn read_message<R: AsyncRead + Unpin>(
                         } else {
                             r.read_u8().await? as u32
                         };
-                        state.lock().leds = Some(
-                            json!({"source":if encoding==LED_VM{"vmware"}else{"qemu"},"caps_lock":bits&4!=0,"num_lock":bits&2!=0,"scroll_lock":bits&1!=0}),
-                        );
+                        state.lock().leds = Some(Leds {
+                            source: if encoding == LED_VM { "vmware" } else { "qemu" },
+                            caps_lock: Some(bits & 4 != 0),
+                            num_lock: Some(bits & 2 != 0),
+                            scroll_lock: Some(bits & 1 != 0),
+                        });
                     }
                     _ => {
                         ensure!(
@@ -674,12 +802,7 @@ async fn read_message<R: AsyncRead + Unpin>(
                     for change in &changes {
                         capture.coverage.mark(*change);
                         if capture.fence_token.is_some() {
-                            if capture.changes.len() < 256 {
-                                capture.changes.push(*change);
-                            } else {
-                                capture.changes.clear();
-                                capture.changes.push(desktop);
-                            }
+                            push_dirty(&mut capture.changes, *change, desktop);
                         }
                     }
                 }
@@ -688,7 +811,7 @@ async fn read_message<R: AsyncRead + Unpin>(
                         pending.fence_token.is_none() && pending.coverage.complete()
                     }) {
                         let pending = s.capture.take().unwrap();
-                        let _ = pending.reply.send((frame.clone(), s.resizes));
+                        let _ = pending.reply.send(Ok((frame.clone(), s.resizes)));
                     }
                     s.frame = Some(frame);
                 }
@@ -750,9 +873,16 @@ async fn read_message<R: AsyncRead + Unpin>(
                 && s.capture.as_ref().and_then(|pending| pending.fence_token) == Some(token)
             {
                 let pending = s.capture.take().unwrap();
-                if let Some(frame) = surface.snapshot(pending.changes, scope) {
-                    let _ = pending.reply.send((frame.clone(), s.resizes));
-                    s.frame = Some(frame);
+                match surface.snapshot(pending.changes, scope) {
+                    Some(frame) => {
+                        let _ = pending.reply.send(Ok((frame.clone(), s.resizes)));
+                        s.frame = Some(frame);
+                    }
+                    None => {
+                        let _ = pending
+                            .reply
+                            .send(Err(anyhow::anyhow!("framebuffer is incomplete at fence")));
+                    }
                 }
             }
         }
@@ -760,17 +890,20 @@ async fn read_message<R: AsyncRead + Unpin>(
     }
     Ok(None)
 }
+
 pub fn pointer(x: u32, y: u32, mask: u8) -> Vec<u8> {
     let mut out = vec![5, mask];
     out.extend((x as u16).to_be_bytes());
     out.extend((y as u16).to_be_bytes());
     out
 }
+
 pub fn key(code: u32, down: bool) -> [u8; 8] {
     let mut out = [4, down.into(), 0, 0, 0, 0, 0, 0];
     out[4..].copy_from_slice(&code.to_be_bytes());
     out
 }
+
 pub fn monotonic(t: Instant) -> f64 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     let base = *START.get_or_init(Instant::now);

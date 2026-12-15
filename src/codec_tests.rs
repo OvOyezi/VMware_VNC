@@ -256,6 +256,9 @@ fn comparison_and_external_roi_keep_exact_desktop_coordinates() {
     let mut pixels = RgbImage::from_fn(3, 2, |x, y| Rgb([(x + 7 * y) as u8, 70, 255]));
     pixels.save_with_format(&file, ImageFormat::Png).unwrap();
     let before = Shot::external(&file, desktop, region).unwrap();
+    // External cropped references store only the cropped pixels rather than a full-desktop canvas.
+    assert_eq!(before.frame.image.dimensions(), (3, 2));
+    assert_eq!(before.image_origin, (4, 2));
     pixels[(1, 1)].0[1] += 7;
     pixels[(2, 0)].0[0] += 128;
     pixels.save_with_format(&file, ImageFormat::Png).unwrap();
@@ -351,12 +354,14 @@ fn content_blocks_and_integer_zoom_preserve_exact_semantics() {
             ("detail".into(), json!({"format": "jpeg"}), vec![5, 6, 7]),
         ],
     };
-    let via_value: Vec<rmcp::model::ContentBlock> = reply
-        .content()
-        .into_iter()
-        .map(|v| serde_json::from_value(v).unwrap())
-        .collect();
-    assert_eq!(reply.content_blocks(), via_value);
+    let blocks = reply.content_blocks();
+    assert_eq!(blocks.len(), 4);
+    assert!(
+        matches!(&blocks[1], rmcp::model::ContentBlock::Image(img) if img.mime_type == "image/png")
+    );
+    assert!(
+        matches!(&blocks[3], rmcp::model::ContentBlock::Image(img) if img.mime_type == "image/jpeg")
+    );
 
     let img = RgbImage::from_fn(9, 7, |x, y| {
         Rgb([(x * 23) as u8, (y * 31) as u8, (x + y) as u8])
@@ -369,7 +374,9 @@ fn content_blocks_and_integer_zoom_preserve_exact_semantics() {
             updated: vec![Rect::full(9, 7)],
             encoding: "raw",
         },
+        desktop: Rect::full(9, 7),
         bounds: Rect::full(9, 7),
+        image_origin: (0, 0),
         id: "z:1".into(),
         received_bytes: 0,
         duration: Duration::ZERO,

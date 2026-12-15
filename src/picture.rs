@@ -1,37 +1,71 @@
 use crate::{
-    api::Fields,
     frame::{Frame, MAX_PIXELS, Rect},
     rfb::monotonic,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use base64ct::{Base64, Encoding};
 use image::{
     ExtendedColorType, ImageDecoder, ImageEncoder, RgbImage,
     codecs::png::{CompressionType, FilterType, PngEncoder},
-    imageops,
 };
 use rmcp::model::{ContentBlock, ImageContent, MetaObject};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    borrow::{Borrow, Cow},
+    borrow::Cow,
     sync::Arc,
     time::{Duration, Instant},
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImageFormat {
+    Png,
+    Jpeg,
+}
+
+impl ImageFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpeg",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Point {
+    pub x: u32,
+    pub y: u32,
+}
+
+#[derive(Clone)]
+pub struct InspectOptions {
+    pub points: Vec<Point>,
+    pub detail_region: Option<Rect>,
+    pub zoom: u32,
+    pub pixel_threshold: u8,
+}
+
 #[derive(Clone)]
 pub struct Shot {
     pub frame: Frame,
+    pub desktop: Rect,
     pub bounds: Rect,
+    pub image_origin: (u32, u32),
     pub id: String,
     pub received_bytes: u64,
     pub duration: Duration,
     pub source: &'static str,
 }
+
 pub struct Reply {
     pub data: Value,
     pub images: Vec<(String, Value, Vec<u8>)>,
 }
+
 impl Reply {
     pub fn json(value: Value) -> Self {
         Self {
@@ -39,16 +73,7 @@ impl Reply {
             images: vec![],
         }
     }
-    pub fn content(&self) -> Vec<Value> {
-        let mut blocks = vec![json!({"type":"text","text":self.data.to_string()})];
-        for (name, metadata, buf) in &self.images {
-            if !name.is_empty() {
-                blocks.push(json!({"type":"text","text":metadata.to_string()}));
-            }
-            blocks.push(json!({"type":"image","mimeType":format!("image/{}",metadata["format"].as_str().unwrap_or("png")),"data":Base64::encode_string(buf),"_meta":{"codex/imageDetail":"original"}}));
-        }
-        blocks
-    }
+
     pub fn content_blocks(&self) -> Vec<ContentBlock> {
         let mut blocks = Vec::with_capacity(1 + self.images.len() * 2);
         blocks.push(ContentBlock::text(self.data.to_string()));
@@ -69,19 +94,23 @@ impl Reply {
         blocks
     }
 }
-fn encode(img: &RgbImage, kind: &str, quality: i64) -> Result<Vec<u8>> {
-    ensure!((1..=95).contains(&quality), "quality must be 1 through 95");
+
+fn encode(img: &RgbImage, kind: ImageFormat, quality: u8) -> Result<Vec<u8>> {
+    ensure!(
+        (1..=100).contains(&quality),
+        "quality must be 1 through 100"
+    );
     let raw_len = img.as_raw().len();
     match kind {
-        "png" => {
+        ImageFormat::Png => {
             let mut out = Vec::with_capacity((raw_len / 6).clamp(4096, 1024 * 1024));
             PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Paeth)
                 .write_image(img, img.width(), img.height(), ExtendedColorType::Rgb8)?;
             Ok(out)
         }
-        "jpeg" => {
+        ImageFormat::Jpeg => {
             let mut out = Vec::with_capacity((raw_len / 12).clamp(4096, 512 * 1024));
-            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality as u8).encode(
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality).encode(
                 img,
                 img.width(),
                 img.height(),
@@ -89,9 +118,9 @@ fn encode(img: &RgbImage, kind: &str, quality: i64) -> Result<Vec<u8>> {
             )?;
             Ok(out)
         }
-        _ => anyhow::bail!("unknown image format"),
     }
 }
+
 fn digest(img: &RgbImage, prefix: &[u8], ints: &[u32]) -> String {
     let mut h = Sha256::new();
     h.update(prefix);
@@ -101,8 +130,9 @@ fn digest(img: &RgbImage, prefix: &[u8], ints: &[u32]) -> String {
     h.update(img.as_raw());
     format!("{:x}", h.finalize())
 }
-fn digest_region(img: &RgbImage, r: Rect, prefix: &[u8], ints: &[u32]) -> String {
-    if r == Rect::full(img.width(), img.height()) {
+
+fn digest_region(img: &RgbImage, local: Rect, prefix: &[u8], ints: &[u32]) -> String {
+    if local == Rect::full(img.width(), img.height()) {
         return digest(img, prefix, ints);
     }
     let mut h = Sha256::new();
@@ -112,29 +142,31 @@ fn digest_region(img: &RgbImage, r: Rect, prefix: &[u8], ints: &[u32]) -> String
     }
     let raw = img.as_raw();
     let stride = img.width() as usize * 3;
-    let row_bytes = r.width as usize * 3;
-    let x_off = r.x as usize * 3;
-    for y in r.y..r.y + r.height {
+    let row_bytes = local.width as usize * 3;
+    let x_off = local.x as usize * 3;
+    for y in local.y..local.y + local.height {
         let start = y as usize * stride + x_off;
         h.update(&raw[start..start + row_bytes]);
     }
     format!("{:x}", h.finalize())
 }
-fn crop(img: &RgbImage, r: Rect) -> Cow<'_, RgbImage> {
-    if r == Rect::full(img.width(), img.height()) {
+
+fn crop(img: &RgbImage, local: Rect) -> Cow<'_, RgbImage> {
+    if local == Rect::full(img.width(), img.height()) {
         return Cow::Borrowed(img);
     }
     let stride = img.width() as usize * 3;
-    let row_bytes = r.width as usize * 3;
-    let x_off = r.x as usize * 3;
-    let mut bytes = Vec::with_capacity(r.area() * 3);
+    let row_bytes = local.width as usize * 3;
+    let x_off = local.x as usize * 3;
+    let mut bytes = Vec::with_capacity(local.area() * 3);
     let raw = img.as_raw();
-    for y in r.y..r.y + r.height {
+    for y in local.y..local.y + local.height {
         let start = y as usize * stride + x_off;
         bytes.extend_from_slice(&raw[start..start + row_bytes]);
     }
-    Cow::Owned(RgbImage::from_raw(r.width, r.height, bytes).unwrap())
+    Cow::Owned(RgbImage::from_raw(local.width, local.height, bytes).unwrap())
 }
+
 fn zoom_nearest(img: &RgbImage, zoom: u32) -> RgbImage {
     let (sw, sh) = img.dimensions();
     let z = zoom as usize;
@@ -183,21 +215,35 @@ fn render_image(
         resized = zoom_nearest(img, zoom);
         &resized
     };
-    let (buf, sha) = if target.as_raw().len() >= 196_608 {
-        let (w, h) = (target.width(), target.height());
-        std::thread::scope(|s| {
-            let hash_job = s.spawn(|| digest(target, &[], &[w, h]));
-            let encoded = encode(target, "png", 80);
-            (encoded, hash_job.join().unwrap())
-        })
-    } else {
-        let encoded = encode(target, "png", 80);
-        let sha = digest(target, &[], &[target.width(), target.height()]);
-        (encoded, sha)
-    };
-    let buf = buf?;
-    let mapping = json!({"origin_x":r.x,"origin_y":r.y,"source_width":r.width,"source_height":r.height,"output_width":target.width(),"output_height":target.height(),"scale":zoom,"color_semantics":semantics});
-    let meta = json!({"image_kind":name,"mapping":mapping,"format":"png","width":target.width(),"height":target.height(),"bytes":buf.len(),"desktop_width":desktop_w,"desktop_height":desktop_h,"origin_x":r.x,"origin_y":r.y,"lossless":true,"source_pixel_format":"RGB8","color_semantics":semantics,"display_scale":zoom,"source_rgb_sha256":sha});
+    let buf = encode(target, ImageFormat::Png, 80)?;
+    let sha = digest(target, &[], &[target.width(), target.height()]);
+    let mapping = json!({
+        "origin_x": r.x,
+        "origin_y": r.y,
+        "source_width": r.width,
+        "source_height": r.height,
+        "output_width": target.width(),
+        "output_height": target.height(),
+        "scale": zoom,
+        "color_semantics": semantics
+    });
+    let meta = json!({
+        "image_kind": name,
+        "mapping": mapping,
+        "format": "png",
+        "width": target.width(),
+        "height": target.height(),
+        "bytes": buf.len(),
+        "desktop_width": desktop_w,
+        "desktop_height": desktop_h,
+        "origin_x": r.x,
+        "origin_y": r.y,
+        "lossless": true,
+        "source_pixel_format": "RGB8",
+        "color_semantics": semantics,
+        "display_scale": zoom,
+        "source_rgb_sha256": sha
+    });
     Ok(RenderedImage {
         name,
         mapping,
@@ -206,10 +252,15 @@ fn render_image(
     })
 }
 
-fn diff_rows(
-    now_raw: &[u8],
-    old_raw: &[u8],
+struct ImageSlice<'a> {
+    raw: &'a [u8],
     stride: usize,
+    origin: (u32, u32),
+}
+
+fn diff_rows(
+    now_img: ImageSlice<'_>,
+    old_img: ImageSlice<'_>,
     b: Rect,
     y_start: u32,
     y_end: u32,
@@ -221,61 +272,39 @@ fn diff_rows(
     let mut min_y = u32::MAX;
     let mut max_x = 0u32;
     let mut max_y = 0u32;
-    let x_off = b.x as usize * 3;
+    let now_x = (b.x - now_img.origin.0) as usize * 3;
+    let old_x = (b.x - old_img.origin.0) as usize * 3;
     let row_bytes = b.width as usize * 3;
     for y in y_start..y_end {
-        let start = y as usize * stride + x_off;
-        let now = &now_raw[start..start + row_bytes];
-        let old = &old_raw[start..start + row_bytes];
+        let now_start = (y - now_img.origin.1) as usize * now_img.stride + now_x;
+        let old_start = (y - old_img.origin.1) as usize * old_img.stride + old_x;
+        let now = &now_img.raw[now_start..now_start + row_bytes];
+        let old = &old_img.raw[old_start..old_start + row_bytes];
         if now == old {
             continue;
         }
         let mut row_min = u32::MAX;
         let mut row_max = 0u32;
-        if thresh == 0 {
-            for (i, (a, p)) in now
-                .as_chunks::<3>()
-                .0
-                .iter()
-                .zip(old.as_chunks::<3>().0)
-                .enumerate()
-            {
-                if a != p {
-                    let delta = a[0]
-                        .abs_diff(p[0])
-                        .max(a[1].abs_diff(p[1]))
-                        .max(a[2].abs_diff(p[2]));
-                    max_delta = max_delta.max(delta);
+        for (i, (a, p)) in now
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(old.as_chunks::<3>().0)
+            .enumerate()
+        {
+            if a != p {
+                let delta = a[0]
+                    .abs_diff(p[0])
+                    .max(a[1].abs_diff(p[1]))
+                    .max(a[2].abs_diff(p[2]));
+                max_delta = max_delta.max(delta);
+                if delta > thresh {
                     count += 1;
                     let idx = i as u32;
                     if row_min == u32::MAX {
                         row_min = idx;
                     }
                     row_max = idx + 1;
-                }
-            }
-        } else {
-            for (i, (a, p)) in now
-                .as_chunks::<3>()
-                .0
-                .iter()
-                .zip(old.as_chunks::<3>().0)
-                .enumerate()
-            {
-                if a != p {
-                    let delta = a[0]
-                        .abs_diff(p[0])
-                        .max(a[1].abs_diff(p[1]))
-                        .max(a[2].abs_diff(p[2]));
-                    max_delta = max_delta.max(delta);
-                    if delta > thresh {
-                        count += 1;
-                        let idx = i as u32;
-                        if row_min == u32::MAX {
-                            row_min = idx;
-                        }
-                        row_max = idx + 1;
-                    }
                 }
             }
         }
@@ -292,6 +321,26 @@ fn diff_rows(
 }
 
 impl Shot {
+    fn local_rect(&self, r: Rect) -> Rect {
+        Rect::new(
+            r.x - self.image_origin.0,
+            r.y - self.image_origin.1,
+            r.width,
+            r.height,
+        )
+    }
+
+    fn pixel(&self, x: u32, y: u32) -> [u8; 3] {
+        self.frame
+            .image
+            .get_pixel(x - self.image_origin.0, y - self.image_origin.1)
+            .0
+    }
+
+    fn crop_rect(&self, r: Rect) -> Cow<'_, RgbImage> {
+        crop(&self.frame.image, self.local_rect(r))
+    }
+
     pub fn view(&self, area: Rect) -> Result<Self> {
         ensure!(
             self.bounds.contains(area),
@@ -301,48 +350,64 @@ impl Shot {
         copy.bounds = area;
         Ok(copy)
     }
-    pub fn screenshot(&self, args: &Value) -> Result<Reply> {
+
+    pub fn screenshot(&self, format: ImageFormat, quality: u8) -> Result<Reply> {
         let b = self.bounds;
-        let img = crop(&self.frame.image, b);
-        let kind = args.string("image_format")?;
-        let quality = args.int("quality")?;
-        let (data, sha) = if b.area() >= 262_144 {
-            std::thread::scope(|s| {
-                let hash_job = s.spawn(|| digest(&img, &[], &[b.width, b.height]));
-                let encoded = encode(&img, kind, quality);
-                (encoded, hash_job.join().unwrap())
-            })
-        } else {
-            let encoded = encode(&img, kind, quality);
-            let sha = digest(&img, &[], &[b.width, b.height]);
-            (encoded, sha)
-        };
-        let data = data?;
-        let meta = json!({"desktop_width":self.frame.image.width(),"desktop_height":self.frame.image.height(),"origin_x":b.x,"origin_y":b.y,"width":b.width,"height":b.height,"format":kind,"bytes":data.len(),"coordinates":"Image origin is expressed in native desktop pixels.","capture_seconds":self.duration.as_secs_f64(),"transport_bytes":self.received_bytes,"wire_encoding":self.frame.encoding,"frame_id":self.id,"frame_received_monotonic":monotonic(self.frame.received),"updated_regions":self.frame.updated.iter().map(|r|r.array()).collect::<Vec<_>>(),"capture_source":self.source,"lossless":kind=="png","display_scale":1,"color_semantics":"original","source_rgb_sha256":sha,"source_pixel_format":"RGB8","frame_age_seconds":self.frame.received.elapsed().as_secs_f64()});
+        let img = self.crop_rect(b);
+        let data = encode(&img, format, quality)?;
+        let sha = digest(&img, &[], &[b.width, b.height]);
+        let kind = format.as_str();
+        let meta = json!({
+            "desktop_width": self.desktop.width,
+            "desktop_height": self.desktop.height,
+            "origin_x": b.x,
+            "origin_y": b.y,
+            "width": b.width,
+            "height": b.height,
+            "format": kind,
+            "bytes": data.len(),
+            "capture_seconds": self.duration.as_secs_f64(),
+            "transport_bytes": self.received_bytes,
+            "wire_encoding": self.frame.encoding,
+            "frame_id": self.id,
+            "frame_received_monotonic": monotonic(self.frame.received),
+            "updated_regions": self.frame.updated.iter().map(|r| r.array()).collect::<Vec<_>>(),
+            "capture_source": self.source,
+            "lossless": format == ImageFormat::Png,
+            "display_scale": 1,
+            "color_semantics": "original",
+            "source_rgb_sha256": sha,
+            "source_pixel_format": "RGB8",
+            "frame_age_seconds": self.frame.received.elapsed().as_secs_f64()
+        });
         Ok(Reply {
             data: meta.clone(),
             images: vec![(String::new(), meta, data)],
         })
     }
-    pub fn difference(&self, other: &Shot, threshold: i64) -> Result<Value> {
+
+    pub fn difference(&self, other: &Shot, threshold: u8) -> Result<Value> {
         ensure!(
-            (0..=255).contains(&threshold),
-            "pixel_threshold must be 0 through 255"
-        );
-        ensure!(
-            other.frame.image.dimensions() == self.frame.image.dimensions()
-                && other.bounds.contains(self.bounds),
+            other.desktop == self.desktop && other.bounds.contains(self.bounds),
             "reference dimensions or region do not match"
         );
         let b = self.bounds;
         let mut count = 0u64;
         let mut max_delta = 0u8;
         let mut bbox = [u32::MAX, u32::MAX, 0, 0];
-        if !Arc::ptr_eq(&self.frame.image, &other.frame.image) {
-            let stride = self.frame.image.width() as usize * 3;
-            let now_raw = self.frame.image.as_raw();
-            let old_raw = other.frame.image.as_raw();
-            let thresh = threshold as u8;
+        let same_backing = Arc::ptr_eq(&self.frame.image, &other.frame.image)
+            && self.image_origin == other.image_origin;
+        if !same_backing {
+            let now_slice = ImageSlice {
+                raw: self.frame.image.as_raw(),
+                stride: self.frame.image.width() as usize * 3,
+                origin: self.image_origin,
+            };
+            let old_slice = ImageSlice {
+                raw: other.frame.image.as_raw(),
+                stride: other.frame.image.width() as usize * 3,
+                origin: other.image_origin,
+            };
             let threads = if b.area() >= 262_144 && b.height >= 64 {
                 std::thread::available_parallelism()
                     .map(|n| n.get().clamp(1, 8))
@@ -352,7 +417,7 @@ impl Shot {
             };
             if threads <= 1 {
                 (count, max_delta, bbox) =
-                    diff_rows(now_raw, old_raw, stride, b, b.y, b.y + b.height, thresh);
+                    diff_rows(now_slice, old_slice, b, b.y, b.y + b.height, threshold);
             } else {
                 let chunk = b.height.div_ceil(threads as u32);
                 let partials: Vec<_> = std::thread::scope(|s| {
@@ -361,9 +426,17 @@ impl Shot {
                     let y_limit = b.y + b.height;
                     while y < y_limit {
                         let y_end = (y + chunk).min(y_limit);
-                        handles.push(s.spawn(move || {
-                            diff_rows(now_raw, old_raw, stride, b, y, y_end, thresh)
-                        }));
+                        let ns = ImageSlice {
+                            raw: now_slice.raw,
+                            stride: now_slice.stride,
+                            origin: now_slice.origin,
+                        };
+                        let os = ImageSlice {
+                            raw: old_slice.raw,
+                            stride: old_slice.stride,
+                            origin: old_slice.origin,
+                        };
+                        handles.push(s.spawn(move || diff_rows(ns, os, b, y, y_end, threshold)));
                         y = y_end;
                     }
                     handles.into_iter().map(|h| h.join().unwrap()).collect()
@@ -380,21 +453,41 @@ impl Shot {
                 }
             }
         }
-        Ok(
-            json!({"changed_pixels":count,"total_pixels":b.area(),"changed_ratio":count as f64/b.area() as f64,"max_channel_difference":max_delta,"changed_bbox":if count>0{Some(bbox)}else{None}}),
-        )
+        Ok(json!({
+            "changed_pixels": count,
+            "total_pixels": b.area(),
+            "changed_ratio": count as f64 / b.area() as f64,
+            "max_channel_difference": max_delta,
+            "changed_bbox": if count > 0 { Some(bbox) } else { None }
+        }))
     }
+
     fn frame_info(&self) -> Value {
         let r = self.bounds;
-        let dw = self.frame.image.width();
-        let dh = self.frame.image.height();
-        json!({"desktop_width":dw,"desktop_height":dh,"origin_x":r.x,"origin_y":r.y,"width":r.width,"height":r.height,"rgb_sha256":digest_region(&self.frame.image,r,b"vnc-inspection-rgb-v1\0",&[dw,dh,r.width,r.height,r.x,r.y]),"hash_input":"vnc-inspection-rgb-v1, geometry and RGB8 bytes"})
+        let dw = self.desktop.width;
+        let dh = self.desktop.height;
+        json!({
+            "desktop_width": dw,
+            "desktop_height": dh,
+            "origin_x": r.x,
+            "origin_y": r.y,
+            "width": r.width,
+            "height": r.height,
+            "rgb_sha256": digest_region(
+                &self.frame.image,
+                self.local_rect(r),
+                b"vnc-inspection-rgb-v1\0",
+                &[dw, dh, r.width, r.height, r.x, r.y]
+            )
+        })
     }
+
+    #[cfg(test)]
     pub fn add_image(
         &self,
         out: &mut Reply,
         name: &'static str,
-        img: impl Borrow<RgbImage>,
+        img: impl std::borrow::Borrow<RgbImage>,
         r: Rect,
         zoom: u32,
         semantics: &'static str,
@@ -405,88 +498,73 @@ impl Shot {
             r,
             zoom,
             semantics,
-            self.frame.image.width(),
-            self.frame.image.height(),
+            self.desktop.width,
+            self.desktop.height,
         )?;
         out.data["image_metadata"][rendered.name] = rendered.mapping;
         out.images
             .push((rendered.name.to_owned(), rendered.meta, rendered.buf));
         Ok(())
     }
-    pub fn add_current(&self, out: &mut Reply) -> Result<()> {
-        self.add_image(
-            out,
-            "current",
-            crop(&self.frame.image, self.bounds),
-            self.bounds,
-            1,
-            "original",
-        )
-    }
-    pub fn inspect(&self, args: &Value, reference: Option<&Shot>) -> Result<Reply> {
-        let zoom = u32::try_from(args.int("zoom")?)?;
-        ensure!((1..=8).contains(&zoom), "zoom must be 1 through 8");
-        let threshold = args.int("pixel_threshold")?;
-        ensure!((0..=255).contains(&threshold), "invalid pixel threshold");
+
+    pub fn inspect(&self, opts: &InspectOptions, reference: Option<&Shot>) -> Result<Reply> {
+        ensure!((1..=8).contains(&opts.zoom), "zoom must be 1 through 8");
+        ensure!(opts.points.len() <= 256, "too many sample points");
         let reference = reference.map(|s| s.view(self.bounds)).transpose()?;
         let comparison = reference
             .as_ref()
-            .map(|s| self.difference(s, threshold))
+            .map(|s| self.difference(s, opts.pixel_threshold))
             .transpose()?;
-        let mut points = Vec::new();
-        if let Some(items) = args["points"].as_array() {
-            ensure!(items.len() <= 256, "too many sample points");
-            for point in items {
-                let x = u32::try_from(point.int("x")?)?;
-                let y = u32::try_from(point.int("y")?)?;
-                ensure!(self.bounds.has(x, y), "point outside inspected region");
-                let rgb = self.frame.image.get_pixel(x, y).0;
-                let mut record = json!({"x":x,"y":y,"rgb":rgb});
-                if let Some(s) = &reference {
-                    let before = s.frame.image.get_pixel(x, y).0;
-                    record["before_rgb"] = json!(before);
-                    record["delta_rgb"] =
-                        json!(std::array::from_fn::<_, 3, _>(
-                            |i| i16::from(rgb[i]) - i16::from(before[i])
-                        ));
-                }
-                points.push(record);
+        let mut points = Vec::with_capacity(opts.points.len());
+        for point in &opts.points {
+            ensure!(
+                self.bounds.has(point.x, point.y),
+                "point outside inspected region"
+            );
+            let rgb = self.pixel(point.x, point.y);
+            let mut record = json!({"x": point.x, "y": point.y, "rgb": rgb});
+            if let Some(s) = &reference {
+                let before = s.pixel(point.x, point.y);
+                record["before_rgb"] = json!(before);
+                record["delta_rgb"] = json!(std::array::from_fn::<_, 3, _>(
+                    |i| i16::from(rgb[i]) - i16::from(before[i])
+                ));
             }
+            points.push(record);
         }
-        let mut detail = args.region("detail_region")?;
+        let mut detail = opts.detail_region;
         let automatic = detail.is_none();
         let mut truncated = false;
-        if detail.is_none() {
-            if let Some(b) = comparison
+        if detail.is_none()
+            && let Some(b) = comparison
                 .as_ref()
                 .and_then(|c| c["changed_bbox"].as_array())
-            {
-                let n = |i: usize| b[i].as_u64().unwrap() as u32;
-                let x = n(0).saturating_sub(8).max(self.bounds.x);
-                let y = n(1).saturating_sub(8).max(self.bounds.y);
-                let w = (n(2) + 8).min(self.bounds.x + self.bounds.width) - x;
-                let h = (n(3) + 8).min(self.bounds.y + self.bounds.height) - y;
-                truncated = w > 256 || h > 256;
-                detail = Some(Rect::new(x, y, w.min(256), h.min(256)));
-            }
+        {
+            let n = |i: usize| b[i].as_u64().unwrap() as u32;
+            let x = n(0).saturating_sub(8).max(self.bounds.x);
+            let y = n(1).saturating_sub(8).max(self.bounds.y);
+            let w = (n(2) + 8).min(self.bounds.x + self.bounds.width) - x;
+            let h = (n(3) + 8).min(self.bounds.y + self.bounds.height) - y;
+            truncated = w > 256 || h > 256;
+            detail = Some(Rect::new(x, y, w.min(256), h.min(256)));
         }
         if let Some(r) = detail {
             ensure!(
                 self.bounds.contains(r)
                     && r.width <= 512
                     && r.height <= 512
-                    && r.area() * zoom as usize * zoom as usize <= 4_194_304,
+                    && r.area() * opts.zoom as usize * opts.zoom as usize <= 4_194_304,
                 "invalid or oversized detail region"
             );
         }
 
-        let current_crop = crop(&self.frame.image, self.bounds);
-        let dw = self.frame.image.width();
-        let dh = self.frame.image.height();
-        let detail_now = detail.map(|r| (r, crop(&self.frame.image, r)));
+        let current_crop = self.crop_rect(self.bounds);
+        let dw = self.desktop.width;
+        let dh = self.desktop.height;
+        let detail_now = detail.map(|r| (r, self.crop_rect(r)));
         let detail_ref_and_diff = detail_now.as_ref().and_then(|(r, now)| {
             reference.as_ref().map(|ref_shot| {
-                let old = crop(&ref_shot.frame.image, *r);
+                let old = ref_shot.crop_rect(*r);
                 let mut diff_bytes = vec![0u8; now.as_raw().len()];
                 for ((d, &a), &b) in diff_bytes.iter_mut().zip(now.as_raw()).zip(old.as_raw()) {
                     *d = a.abs_diff(b).saturating_mul(16);
@@ -496,98 +574,130 @@ impl Shot {
                     *r,
                     old,
                     diff,
-                    ref_shot.frame.image.width(),
-                    ref_shot.frame.image.height(),
+                    ref_shot.desktop.width,
+                    ref_shot.desktop.height,
                 )
             })
         });
 
-        let (frame_info, reference_info, rendered_images) = std::thread::scope(|s| {
-            let current_img_ref = current_crop.as_ref();
-            let current_bounds = self.bounds;
-            let frame_info_job = s.spawn(move || {
-                let r = current_bounds;
-                json!({"desktop_width":dw,"desktop_height":dh,"origin_x":r.x,"origin_y":r.y,"width":r.width,"height":r.height,"rgb_sha256":digest(current_img_ref,b"vnc-inspection-rgb-v1\0",&[dw,dh,r.width,r.height,r.x,r.y]),"hash_input":"vnc-inspection-rgb-v1, geometry and RGB8 bytes"})
-            });
-            let ref_info_job = reference.as_ref().map(|ref_shot| {
-                let same_ptr = Arc::ptr_eq(&self.frame.image, &ref_shot.frame.image);
-                (!same_ptr).then(|| s.spawn(move || ref_shot.frame_info()))
-            });
-
-            let current_job = s.spawn(move || {
-                render_image(
-                    "current",
-                    current_img_ref,
-                    current_bounds,
-                    1,
-                    "original",
-                    dw,
-                    dh,
-                )
-            });
-
-            let detail_cur_job = detail_now.as_ref().map(|(r, now)| {
-                let r = *r;
-                let img_ref = now.as_ref();
-                s.spawn(move || {
-                    render_image("detail_current", img_ref, r, zoom, "original", dw, dh)
-                })
-            });
-
-            let detail_pair_jobs = detail_ref_and_diff
-                .as_ref()
-                .map(|(r, old, diff, ref_dw, ref_dh)| {
-                    let r = *r;
-                    let old_ref = old.as_ref();
-                    let diff_ref = diff;
-                    let ref_dw = *ref_dw;
-                    let ref_dh = *ref_dh;
-                    let detail_ref = s.spawn(move || {
-                        render_image(
-                            "detail_reference",
-                            old_ref,
-                            r,
-                            zoom,
-                            "original",
-                            ref_dw,
-                            ref_dh,
-                        )
-                    });
-                    let diff_job = s.spawn(move || {
-                        render_image(
-                            "difference_amplified",
-                            diff_ref,
-                            r,
-                            zoom,
-                            "altered: per-channel absolute difference multiplied by 16 and clipped to 255",
-                            dw,
-                            dh,
-                        )
-                    });
-                    (detail_ref, diff_job)
-                });
-
-            let fi = frame_info_job.join().unwrap();
-            let ri = match ref_info_job {
-                None => None,
-                Some(None) => Some(fi.clone()),
-                Some(Some(job)) => Some(job.join().unwrap()),
-            };
-            let mut imgs = Vec::with_capacity(4);
-            imgs.push(current_job.join().unwrap());
-            if let Some(job) = detail_cur_job {
-                imgs.push(job.join().unwrap());
+        let current_img_ref = current_crop.as_ref();
+        let current_bounds = self.bounds;
+        let frame_info = json!({
+            "desktop_width": dw,
+            "desktop_height": dh,
+            "origin_x": current_bounds.x,
+            "origin_y": current_bounds.y,
+            "width": current_bounds.width,
+            "height": current_bounds.height,
+            "rgb_sha256": digest(
+                current_img_ref,
+                b"vnc-inspection-rgb-v1\0",
+                &[dw, dh, current_bounds.width, current_bounds.height, current_bounds.x, current_bounds.y]
+            )
+        });
+        let reference_info = reference.as_ref().map(|ref_shot| {
+            let same_ptr = Arc::ptr_eq(&self.frame.image, &ref_shot.frame.image)
+                && self.image_origin == ref_shot.image_origin;
+            if same_ptr {
+                frame_info.clone()
+            } else {
+                ref_shot.frame_info()
             }
-            if let Some((detail_ref, diff_job)) = detail_pair_jobs {
-                imgs.push(detail_ref.join().unwrap());
-                imgs.push(diff_job.join().unwrap());
-            }
-            (fi, ri, imgs)
         });
 
-        let mut out = Reply::json(
-            json!({"frame":frame_info,"reference":reference_info,"comparison":comparison,"points":points,"detail_region":detail.map(|r|r.array()),"detail_selection":{"automatic":automatic,"reason":if automatic{"changed_bbox"}else{"explicit"},"truncated":truncated,"truncation_reasons":if truncated{vec!["size_limit"]}else{vec![]}},"zoom":zoom,"pixel_threshold":threshold,"image_metadata":{}}),
-        );
+        let zoom = opts.zoom;
+        let rendered_images = if detail_now.is_none() {
+            vec![render_image(
+                "current",
+                current_img_ref,
+                current_bounds,
+                1,
+                "original",
+                dw,
+                dh,
+            )]
+        } else {
+            std::thread::scope(|s| {
+                let current_job = s.spawn(move || {
+                    render_image(
+                        "current",
+                        current_img_ref,
+                        current_bounds,
+                        1,
+                        "original",
+                        dw,
+                        dh,
+                    )
+                });
+                let detail_cur_job = detail_now.as_ref().map(|(r, now)| {
+                    let r = *r;
+                    let img_ref = now.as_ref();
+                    s.spawn(move || {
+                        render_image("detail_current", img_ref, r, zoom, "original", dw, dh)
+                    })
+                });
+                let detail_pair_jobs =
+                    detail_ref_and_diff
+                        .as_ref()
+                        .map(|(r, old, diff, ref_dw, ref_dh)| {
+                            let r = *r;
+                            let old_ref = old.as_ref();
+                            let diff_ref = diff;
+                            let ref_dw = *ref_dw;
+                            let ref_dh = *ref_dh;
+                            let detail_ref = s.spawn(move || {
+                                render_image(
+                                    "detail_reference",
+                                    old_ref,
+                                    r,
+                                    zoom,
+                                    "original",
+                                    ref_dw,
+                                    ref_dh,
+                                )
+                            });
+                            let diff_job = s.spawn(move || {
+                                render_image(
+                                    "difference_amplified",
+                                    diff_ref,
+                                    r,
+                                    zoom,
+                                    "altered: per-channel absolute difference multiplied by 16 and clipped to 255",
+                                    dw,
+                                    dh,
+                                )
+                            });
+                            (detail_ref, diff_job)
+                        });
+                let mut imgs = Vec::with_capacity(4);
+                imgs.push(current_job.join().unwrap());
+                if let Some(job) = detail_cur_job {
+                    imgs.push(job.join().unwrap());
+                }
+                if let Some((detail_ref, diff_job)) = detail_pair_jobs {
+                    imgs.push(detail_ref.join().unwrap());
+                    imgs.push(diff_job.join().unwrap());
+                }
+                imgs
+            })
+        };
+
+        let mut out = Reply::json(json!({
+            "frame": frame_info,
+            "reference": reference_info,
+            "comparison": comparison,
+            "points": points,
+            "detail_region": detail.map(|r| r.array()),
+            "detail_selection": {
+                "automatic": automatic,
+                "reason": if automatic { "changed_bbox" } else { "explicit" },
+                "truncated": truncated,
+                "truncation_reasons": if truncated { vec!["size_limit"] } else { vec![] }
+            },
+            "zoom": zoom,
+            "pixel_threshold": opts.pixel_threshold,
+            "image_metadata": {}
+        }));
         for item in rendered_images {
             let rendered = item?;
             out.data["image_metadata"][rendered.name] = rendered.mapping;
@@ -605,6 +715,7 @@ impl Shot {
         }
         Ok(out)
     }
+
     pub fn external(path: &std::path::Path, desktop: Rect, region: Rect) -> Result<Self> {
         ensure!(
             desktop.contains(region) && desktop.area() <= MAX_PIXELS,
@@ -630,73 +741,20 @@ impl Shot {
             "reference dimensions do not match"
         );
         let img = image::DynamicImage::from_decoder(decoder)?.into_rgb8();
-        let full = if desktop == region {
-            img
-        } else {
-            let mut full = RgbImage::new(desktop.width, desktop.height);
-            imageops::replace(&mut full, &img, region.x.into(), region.y.into());
-            full
-        };
         Ok(Self {
             frame: Frame {
-                image: Arc::new(full),
+                image: Arc::new(img),
                 received: Instant::now(),
                 updated: vec![],
                 encoding: "raw",
             },
+            desktop,
             bounds: region,
+            image_origin: (region.x, region.y),
             id: "file".into(),
             received_bytes: 0,
             duration: Duration::ZERO,
             source: "file",
         })
     }
-}
-pub fn keyboard(args: &Value, leds: Option<Value>, ime: Option<&Value>) -> Result<(Value, bool)> {
-    ensure!(
-        args["reference_id"].is_null()
-            && args["points"].is_null()
-            && args["detail_region"].is_null()
-            && args.int("zoom")? == 4
-            && args.int("pixel_threshold")? == 0,
-        "keyboard fields cannot be combined with pixel comparisons"
-    );
-    let mut fields = json!({});
-    let mut missing = Vec::new();
-    for key in args["keyboard_fields"]
-        .as_array()
-        .context("expected keyboard fields")?
-    {
-        let k = key.as_str().context("invalid keyboard field")?;
-        let (value, source) = if let Some(v) = leds.as_ref().and_then(|report| report.get(k)) {
-            (
-                Some(v.clone()),
-                leds.as_ref().and_then(|r| r.get("source")).cloned(),
-            )
-        } else if matches!(k, "ime_mode" | "character_width")
-            && let Some(v) = ime
-                .and_then(|report| report.get(k))
-                .filter(|v| !v.is_null())
-        {
-            (
-                Some(v.clone()),
-                Some(Value::String("windows-guest-ime".into())),
-            )
-        } else {
-            (None, None)
-        };
-        fields[k] = json!({"value":value,"source":source});
-        if value.is_none() && !missing.contains(&k) {
-            missing.push(k);
-        }
-    }
-    let mut kb =
-        json!({"fields":fields,"unresolved_fields":missing,"visual_evidence":{"available":false}});
-    if let Some(report) = ime {
-        kb["guest_ime"] = report.clone();
-    }
-    Ok((
-        json!({"keyboard":kb,"image_metadata":{}}),
-        !missing.is_empty(),
-    ))
 }

@@ -1,13 +1,75 @@
 use crate::{
-    api::Fields,
     frame::Rect,
     rfb::{self, Link},
 };
 use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::time::Duration;
 use tokio::time::sleep;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+}
+
+impl MouseButton {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Middle => "middle",
+            Self::Right => "right",
+        }
+    }
+
+    pub fn bit(self) -> u8 {
+        match self {
+            Self::Left => 1,
+            Self::Middle => 2,
+            Self::Right => 4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScrollDirection {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+impl ScrollDirection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Up => "up",
+            Self::Down => "down",
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
+    fn bit(self) -> u8 {
+        match self {
+            Self::Up => 8,
+            Self::Down => 16,
+            Self::Left => 32,
+            Self::Right => 64,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EntryMode {
+    Direct,
+    WinAlt,
+}
 
 #[derive(Clone, Debug)]
 pub struct Chord {
@@ -18,10 +80,13 @@ pub struct Chord {
 
 const SHIFT_L: u32 = 0xffe1;
 const ALT_L: u32 = 0xffe9;
+const CAPSLOCK: u32 = 0xffe5;
 const NUMLOCK: u32 = 0xff7f;
+const SCROLLLOCK: u32 = 0xff14;
 const KEY_HOLD: Duration = Duration::from_millis(30);
 const MOD_SETTLE: Duration = Duration::from_millis(10);
 const INTER_KEY_GAP_CAP: Duration = Duration::from_millis(20);
+const SCROLL_GAP: Duration = Duration::from_millis(10);
 const NUMLOCK_WAIT: Duration = Duration::from_millis(500);
 
 const MODS: [(&str, u32); 8] = [
@@ -68,9 +133,9 @@ fn symbol(s: &str) -> Result<(String, u32)> {
         "equal" => ("equal", 61),
         "slash" => ("slash", 47),
         "backslash" => ("backslash", 92),
-        "capslock" | "caps_lock" => ("capslock", 0xffe5),
+        "capslock" | "caps_lock" => ("capslock", CAPSLOCK),
         "numlock" | "num_lock" => ("numlock", NUMLOCK),
-        "scrolllock" | "scroll_lock" => ("scrolllock", 0xff14),
+        "scrolllock" | "scroll_lock" => ("scrolllock", SCROLLLOCK),
         "menu" => ("menu", 0xff67),
         "kp_enter" => ("kp_enter", 0xff8d),
         "kp_multiply" => ("kp_multiply", 0xffaa),
@@ -229,22 +294,19 @@ pub struct Input {
     position: (u32, u32),
 }
 
-pub(crate) fn button(name: &str) -> Result<u8> {
-    match name {
-        "left" => Ok(1),
-        "middle" => Ok(2),
-        "right" => Ok(4),
-        _ => bail!("invalid mouse button"),
-    }
-}
-
 impl Input {
     pub fn validate_chord(&self, c: &Chord) -> Result<()> {
         self.free_codes(&c.codes)
     }
-    pub fn idle(&self) -> bool {
-        self.pressed.is_empty() && self.buttons == 0
+
+    pub fn has_held_keys(&self) -> bool {
+        !self.pressed.is_empty()
     }
+
+    pub fn button_held(&self, btn: MouseButton) -> bool {
+        self.buttons & btn.bit() != 0
+    }
+
     fn free_codes(&self, codes: &[u32]) -> Result<()> {
         ensure!(
             !codes.iter().any(|key| self.pressed.contains(key)),
@@ -252,22 +314,32 @@ impl Input {
         );
         Ok(())
     }
+
     async fn press_codes(&mut self, link: &Link, codes: &[u32]) -> Result<()> {
         self.free_codes(codes)?;
         self.pressed.extend_from_slice(codes);
-        if codes
-            .iter()
-            .any(|&code| matches!(code, 0xffe5 | NUMLOCK | 0xff14))
-        {
-            link.state.lock().leds = None;
+        for &code in codes {
+            let field = match code {
+                CAPSLOCK => Some("caps_lock"),
+                NUMLOCK => Some("num_lock"),
+                SCROLLLOCK => Some("scroll_lock"),
+                _ => None,
+            };
+            if let Some(field) = field
+                && let Some(leds) = &mut link.state.lock().leds
+            {
+                leds.clear_field(field);
+            }
         }
         Self::send_codes(link, codes, true).await
     }
+
     async fn release_codes(&mut self, link: &Link, codes: &[u32]) -> Result<()> {
         Self::send_codes(link, codes, false).await?;
         self.pressed.retain(|code| !codes.contains(code));
         Ok(())
     }
+
     async fn press(&mut self, link: &Link, c: &Chord) -> Result<()> {
         self.free_codes(&c.codes)?;
         if c.mod_count == 0 || c.mod_count == c.codes.len() {
@@ -278,6 +350,7 @@ impl Input {
         sleep(MOD_SETTLE).await;
         self.press_codes(link, keys).await
     }
+
     async fn release(&mut self, link: &Link, c: &Chord) -> Result<()> {
         if c.mod_count == 0 || c.mod_count == c.codes.len() {
             return self.release_codes(link, &c.codes).await;
@@ -287,6 +360,7 @@ impl Input {
         sleep(MOD_SETTLE).await;
         self.release_codes(link, mods).await
     }
+
     async fn send_codes(link: &Link, codes: &[u32], down: bool) -> Result<()> {
         if let [single] = codes {
             return link.send(&rfb::key(*single, down)).await;
@@ -303,6 +377,7 @@ impl Input {
         }
         link.send(&packet).await
     }
+
     pub async fn stroke(&mut self, link: &Link, c: &Chord, hold: Duration) -> Result<()> {
         self.press(link, c).await?;
         if !hold.is_zero() {
@@ -310,6 +385,7 @@ impl Input {
         }
         self.release(link, c).await
     }
+
     async fn tap_code(&mut self, link: &Link, code: u32, hold: Duration) -> Result<()> {
         self.press_codes(link, &[code]).await?;
         if !hold.is_zero() {
@@ -317,11 +393,13 @@ impl Input {
         }
         self.release_codes(link, &[code]).await
     }
+
     async fn motion(&mut self, link: &Link, x: u32, y: u32, mask: u8) -> Result<()> {
         self.position = (x, y);
         self.buttons = mask;
         link.send(&rfb::pointer(x, y, mask)).await
     }
+
     pub async fn cleanup(&mut self, link: &Link) {
         for key in self.pressed.drain(..).rev() {
             let _ = link.send(&rfb::key(key, false)).await;
@@ -334,16 +412,54 @@ impl Input {
         self.buttons = 0;
         self.held.clear();
     }
-    pub fn validate_point(screen: Rect, x: i64, y: i64) -> Result<(u32, u32)> {
-        let x = u32::try_from(x)?;
-        let y = u32::try_from(y)?;
+
+    pub fn validate_point(screen: Rect, x: u32, y: u32) -> Result<(u32, u32)> {
         ensure!(
             screen.has(x, y),
-            "pointer coordinates are outside the observed desktop"
+            "pointer coordinates are outside the desktop"
         );
         Ok((x, y))
     }
-    pub async fn click(&mut self, link: &Link, x: u32, y: u32, bit: u8, count: i64) -> Result<()> {
+
+    pub async fn move_to(&mut self, link: &Link, screen: Rect, x: u32, y: u32) -> Result<Value> {
+        let (x, y) = Self::validate_point(screen, x, y)?;
+        self.motion(link, x, y, self.buttons).await?;
+        Ok(json!({"moved": true, "x": x, "y": y}))
+    }
+
+    pub(crate) async fn position_for_click(&mut self, link: &Link, x: u32, y: u32) -> Result<()> {
+        self.motion(link, x, y, self.buttons).await?;
+        sleep(Duration::from_millis(150)).await;
+        Ok(())
+    }
+
+    pub(crate) async fn click_once(&mut self, link: &Link, x: u32, y: u32, bit: u8) -> Result<()> {
+        ensure!(self.buttons & bit == 0, "button is already held");
+        self.motion(link, x, y, self.buttons | bit).await?;
+        sleep(Duration::from_millis(80)).await;
+        self.motion(link, x, y, self.buttons & !bit).await
+    }
+
+    pub(crate) async fn click_immediate(
+        &mut self,
+        link: &Link,
+        x: u32,
+        y: u32,
+        bit: u8,
+    ) -> Result<()> {
+        ensure!(self.buttons & bit == 0, "button is already held");
+        self.motion(link, x, y, self.buttons).await?;
+        self.click_once(link, x, y, bit).await
+    }
+
+    pub async fn click_raw(
+        &mut self,
+        link: &Link,
+        x: u32,
+        y: u32,
+        bit: u8,
+        count: u32,
+    ) -> Result<()> {
         ensure!(self.buttons & bit == 0, "button is already held");
         self.position_for_click(link, x, y).await?;
         for i in 0..count {
@@ -354,178 +470,172 @@ impl Input {
         }
         Ok(())
     }
-    pub(crate) async fn position_for_click(&mut self, link: &Link, x: u32, y: u32) -> Result<()> {
-        self.motion(link, x, y, self.buttons).await?;
-        sleep(Duration::from_millis(150)).await;
-        Ok(())
-    }
-    pub(crate) async fn click_once(&mut self, link: &Link, x: u32, y: u32, bit: u8) -> Result<()> {
-        ensure!(self.buttons & bit == 0, "button is already held");
-        self.motion(link, x, y, self.buttons | bit).await?;
-        sleep(Duration::from_millis(80)).await;
-        self.motion(link, x, y, self.buttons & !bit).await
-    }
-    pub async fn act(
+
+    pub async fn click(
         &mut self,
         link: &Link,
-        op: &str,
-        a: &Value,
         screen: Rect,
+        x: u32,
+        y: u32,
+        btn: MouseButton,
+        count: u32,
         budget: Duration,
     ) -> Result<Value> {
-        let ms = Duration::from_millis;
-        let point = |kx, ky| Self::validate_point(screen, a.int(kx)?, a.int(ky)?);
-        match op {
-            "wake" => {
-                ensure!(
-                    self.pressed.is_empty() && self.buttons == 0,
-                    "release held input before waking the display"
-                );
-                let (x, y) = self.position;
-                let next = if x > 0 { x - 1 } else { 1 };
-                self.motion(link, next, y, 0).await?;
-                self.motion(link, x, y, 0).await?;
-                Ok(
-                    json!({"wake_sent":true,"input":"pointer-motion-only","application_verified":false,"next_action":"Capture the display to check its state."}),
-                )
-            }
-            "keypress" | "key_down" | "key_up" => {
-                let c = chord(a.string("key")?)?;
-                match op {
-                    "keypress" => {
-                        self.stroke(link, &c, KEY_HOLD).await?;
-                        Ok(json!({"pressed":c.name}))
-                    }
-                    "key_down" => {
-                        self.press(link, &c).await?;
-                        self.held.push(c.clone());
-                        Ok(json!({"key_down":c.name}))
-                    }
-                    _ => {
-                        let index = self
-                            .held
-                            .iter()
-                            .position(|old| old.codes == c.codes)
-                            .context("no matching complete held chord")?;
-                        self.release(link, &c).await?;
-                        self.held.remove(index);
-                        Ok(json!({"key_up":c.name}))
-                    }
-                }
-            }
-            "move" => {
-                let (x, y) = point("x", "y")?;
-                self.motion(link, x, y, self.buttons).await?;
-                Ok(json!({"moved":true,"x":x,"y":y}))
-            }
-            "click" | "scroll" => {
-                let (x, y) = point("x", "y")?;
-                if op == "click" {
-                    let name = a.string("button")?;
-                    let n = a.int("count")?;
-                    ensure!((1..=3).contains(&n), "click count must be 1 to 3");
-                    ensure!(
-                        ms(150 + 80 * n as u64 + 40 * (n as u64 - 1)) <= budget,
-                        "click exceeds action budget"
-                    );
-                    self.click(link, x, y, button(name)?, n).await?;
-                    Ok(json!({"clicked":name,"count":n,"x":x,"y":y}))
-                } else {
-                    let direction = a.string("direction")?;
-                    let n = a.int("amount")?;
-                    ensure!((1..=20).contains(&n), "scroll amount must be 1 to 20");
-                    let bit = match direction {
-                        "up" => 8,
-                        "down" => 16,
-                        "left" => 32,
-                        "right" => 64,
-                        _ => bail!("invalid scroll direction"),
-                    };
-                    ensure!(
-                        ms(150 + 80 * n as u64 + 40 * (n as u64 - 1)) <= budget,
-                        "scroll exceeds action budget"
-                    );
-                    self.click(link, x, y, bit, n).await?;
-                    Ok(json!({"scrolled":direction,"amount":n,"x":x,"y":y}))
-                }
-            }
-            "mouse_down" | "mouse_up" => {
-                let (x, y) = point("x", "y")?;
-                let name = a.string("button")?;
-                let bit = button(name)?;
-                let down = op == "mouse_down";
-                ensure!(
-                    (self.buttons & bit == 0) == down,
-                    "mouse button state does not match request"
-                );
-                self.motion(link, x, y, self.buttons).await?;
-                sleep(ms(150)).await;
-                self.motion(link, x, y, self.buttons ^ bit).await?;
-                Ok(json!({(op):name,"x":x,"y":y}))
-            }
-            "drag" => {
-                let (x, y) = point("x1", "y1")?;
-                let (ex, ey) = point("x2", "y2")?;
-                let name = a.string("button")?;
-                let bit = button(name)?;
-                ensure!(self.buttons & bit == 0, "drag button already held");
-                let steps = i64::from(x.abs_diff(ex).max(y.abs_diff(ey))).clamp(1, 30);
-                ensure!(
-                    ms(310 + 20 * steps as u64) <= budget,
-                    "drag exceeds action budget"
-                );
-                self.motion(link, x, y, self.buttons).await?;
-                sleep(ms(150)).await;
-                self.motion(link, x, y, self.buttons | bit).await?;
-                sleep(ms(80)).await;
-                for i in 1..=steps {
-                    let lerp = |a: u32, b: u32| {
-                        (a as f64 + (b as f64 - a as f64) * i as f64 / steps as f64).round() as u32
-                    };
-                    self.motion(link, lerp(x, ex), lerp(y, ey), self.buttons)
-                        .await?;
-                    sleep(ms(20)).await;
-                }
-                sleep(ms(80)).await;
-                self.motion(link, ex, ey, self.buttons & !bit).await?;
-                Ok(json!({"dragged":name,"from":[x,y],"to":[ex,ey]}))
-            }
-            "type_keys" => self.type_keys(link, a, budget).await,
-            _ => bail!("unknown input operation"),
-        }
+        let (x, y) = Self::validate_point(screen, x, y)?;
+        ensure!((1..=10).contains(&count), "click count must be 1 to 10");
+        let needed = Duration::from_millis(150 + 80 * u64::from(count) + 40 * u64::from(count - 1));
+        ensure!(needed <= budget, "click exceeds action budget");
+        self.click_raw(link, x, y, btn.bit(), count).await?;
+        Ok(json!({"clicked": btn.as_str(), "count": count, "x": x, "y": y}))
     }
-    async fn type_keys(&mut self, link: &Link, a: &Value, budget: Duration) -> Result<Value> {
-        let text = a.string("text")?;
-        let mode = a.string("entry_mode")?;
-        let delay = a.int("delay_ms")?;
+
+    pub async fn scroll(
+        &mut self,
+        link: &Link,
+        screen: Rect,
+        x: u32,
+        y: u32,
+        direction: ScrollDirection,
+        amount: u32,
+        budget: Duration,
+    ) -> Result<Value> {
+        let (x, y) = Self::validate_point(screen, x, y)?;
         ensure!(
-            (0..=1000).contains(&delay) && text.chars().count() <= 100_000,
-            "invalid text length or key delay"
+            (1..=100).contains(&amount),
+            "scroll amount must be 1 to 100"
         );
+        let bit = direction.bit();
+        ensure!(self.buttons & bit == 0, "scroll button is already held");
+        let needed = SCROLL_GAP * amount.saturating_sub(1);
+        ensure!(needed <= budget, "scroll exceeds action budget");
+        self.motion(link, x, y, self.buttons).await?;
+        for i in 0..amount {
+            self.motion(link, x, y, self.buttons | bit).await?;
+            self.motion(link, x, y, self.buttons & !bit).await?;
+            if i + 1 < amount {
+                sleep(SCROLL_GAP).await;
+            }
+        }
+        Ok(json!({"scrolled": direction.as_str(), "amount": amount, "x": x, "y": y}))
+    }
+
+    pub async fn mouse_button(
+        &mut self,
+        link: &Link,
+        screen: Rect,
+        x: u32,
+        y: u32,
+        btn: MouseButton,
+        down: bool,
+    ) -> Result<Value> {
+        let (x, y) = Self::validate_point(screen, x, y)?;
+        let bit = btn.bit();
         ensure!(
-            self.idle(),
-            "release held keys and mouse buttons before text input"
+            (self.buttons & bit == 0) == down,
+            "mouse button state does not match request"
+        );
+        self.motion(link, x, y, self.buttons).await?;
+        sleep(Duration::from_millis(150)).await;
+        self.motion(link, x, y, self.buttons ^ bit).await?;
+        let key = if down { "mouse_down" } else { "mouse_up" };
+        Ok(json!({key: btn.as_str(), "x": x, "y": y}))
+    }
+
+    pub async fn drag(
+        &mut self,
+        link: &Link,
+        screen: Rect,
+        x1: u32,
+        y1: u32,
+        x2: u32,
+        y2: u32,
+        btn: MouseButton,
+        budget: Duration,
+    ) -> Result<Value> {
+        let (x, y) = Self::validate_point(screen, x1, y1)?;
+        let (ex, ey) = Self::validate_point(screen, x2, y2)?;
+        let bit = btn.bit();
+        ensure!(self.buttons & bit == 0, "drag button already held");
+        let steps = u64::from(x.abs_diff(ex).max(y.abs_diff(ey))).clamp(1, 30);
+        ensure!(
+            Duration::from_millis(310 + 20 * steps) <= budget,
+            "drag exceeds action budget"
+        );
+        self.motion(link, x, y, self.buttons).await?;
+        sleep(Duration::from_millis(150)).await;
+        self.motion(link, x, y, self.buttons | bit).await?;
+        sleep(Duration::from_millis(80)).await;
+        for i in 1..=steps {
+            let lerp = |a: u32, b: u32| {
+                (a as f64 + (b as f64 - a as f64) * i as f64 / steps as f64).round() as u32
+            };
+            self.motion(link, lerp(x, ex), lerp(y, ey), self.buttons)
+                .await?;
+            sleep(Duration::from_millis(20)).await;
+        }
+        sleep(Duration::from_millis(80)).await;
+        self.motion(link, ex, ey, self.buttons & !bit).await?;
+        Ok(json!({"dragged": btn.as_str(), "from": [x, y], "to": [ex, ey]}))
+    }
+
+    pub async fn keypress(&mut self, link: &Link, key: &str) -> Result<Value> {
+        let c = chord(key)?;
+        self.stroke(link, &c, KEY_HOLD).await?;
+        Ok(json!({"pressed": c.name}))
+    }
+
+    pub async fn key_down(&mut self, link: &Link, key: &str) -> Result<Value> {
+        let c = chord(key)?;
+        self.press(link, &c).await?;
+        self.held.push(c.clone());
+        Ok(json!({"key_down": c.name}))
+    }
+
+    pub async fn key_up(&mut self, link: &Link, key: &str) -> Result<Value> {
+        let c = chord(key)?;
+        if let Some(index) = self.held.iter().position(|old| old.codes == c.codes) {
+            self.release(link, &c).await?;
+            self.held.remove(index);
+            return Ok(json!({"key_up": c.name}));
+        }
+        ensure!(
+            c.codes.iter().all(|code| self.pressed.contains(code)),
+            "key is not currently held"
+        );
+        self.release(link, &c).await?;
+        self.held
+            .retain(|old| old.codes.iter().all(|code| self.pressed.contains(code)));
+        Ok(json!({"key_up": c.name}))
+    }
+
+    pub async fn type_keys(
+        &mut self,
+        link: &Link,
+        text: &str,
+        delay_ms: u64,
+        mode: EntryMode,
+        expect_caps_lock: Option<bool>,
+        budget: Duration,
+    ) -> Result<Value> {
+        ensure!(delay_ms <= 1000, "delay_ms must be 0 through 1000");
+        ensure!(
+            !self.has_held_keys(),
+            "release held keys before typing text"
         );
         let check_caps = || -> Result<()> {
-            if let Some(expected) = a["expect_caps_lock"].as_bool() {
+            if let Some(expected) = expect_caps_lock {
                 let s = link.state.lock();
                 ensure!(
-                    s.leds.as_ref().and_then(|v| v["caps_lock"].as_bool()) == Some(expected),
+                    s.leds.as_ref().and_then(|v| v.caps_lock) == Some(expected),
                     "Caps Lock is unknown or differs from expectation"
                 );
             }
             Ok(())
         };
         check_caps()?;
-        let minimum_delay = match mode {
-            "direct" | "win-alt" => 10,
-            "richedit-hex" => 20,
-            "gtk-hex" => 40,
-            _ => bail!("unknown keyboard entry mode"),
-        };
-        let delay = Duration::from_millis(delay.max(minimum_delay) as u64);
+        let delay = Duration::from_millis(delay_ms.max(10));
         let gap = delay.min(INTER_KEY_GAP_CAP);
-        if mode == "win-alt" {
+        if mode == EntryMode::WinAlt {
             return self
                 .type_win_alt(link, text, delay, gap, budget, &check_caps)
                 .await;
@@ -533,86 +643,38 @@ impl Input {
         let mut strokes = Vec::new();
         let mut chars = text.chars().peekable();
         while let Some(c) = chars.next() {
-            if mode == "direct" {
-                let key = match c {
-                    '\r' => {
-                        chars.next_if_eq(&'\n');
-                        "enter".into()
-                    }
-                    '\n' => "enter".into(),
-                    '\t' => "tab".into(),
-                    ' ' => "space".into(),
-                    _ => c.to_string(),
-                };
-                strokes.push(chord(&key)?);
-            } else {
-                ensure!(
-                    !c.is_control(),
-                    "control characters cannot be entered in hexadecimal mode"
-                );
-                let digits = format!("{:04x}", c as u32);
-                if mode == "gtk-hex" {
-                    strokes.push(chord("ctrl-shift-u")?);
+            let key = match c {
+                '\r' => {
+                    chars.next_if_eq(&'\n');
+                    "enter".into()
                 }
-                for hex in digits.chars() {
-                    strokes.push(chord(&hex.to_string())?);
-                }
-                if mode == "richedit-hex" {
-                    for _ in 0..digits.len() {
-                        strokes.push(chord("shift-left")?);
-                    }
-                    strokes.push(chord("alt-x")?);
-                } else {
-                    strokes.push(chord("enter")?);
-                }
-            }
+                '\n' => "enter".into(),
+                '\t' => "tab".into(),
+                ' ' => "space".into(),
+                _ => c.to_string(),
+            };
+            strokes.push(chord(&key)?);
         }
         for stroke in &strokes {
             self.free_codes(&stroke.codes)?;
         }
-        let planned = if mode == "direct" {
-            direct_duration(&strokes, delay, gap)
-        } else {
-            chord_sequence_duration(&strokes, delay, gap)
-        };
         ensure!(
-            planned <= budget,
-            "expanded keyboard input exceeds action budget"
+            direct_duration(&strokes, delay, gap) <= budget,
+            "keyboard input exceeds action budget"
         );
-        if mode == "direct" {
-            self.send_direct(link, &strokes, delay, gap, &check_caps)
-                .await?;
-        } else {
-            for (i, c) in strokes.iter().enumerate() {
-                check_caps()?;
-                self.stroke(link, c, delay).await?;
-                if i + 1 < strokes.len() {
-                    sleep(gap).await;
-                }
-            }
-        }
+        self.send_direct(link, &strokes, delay, gap, &check_caps)
+            .await?;
         check_caps()?;
         let n = text.chars().count();
-        let mut out = json!({
+        Ok(json!({
             "submitted_characters": n,
             "typed_characters": n,
             "effective_key_delay_ms": delay.as_millis() as u64,
             "inter_key_gap_ms": gap.as_millis() as u64,
             "transport": "keys",
             "input_method_sensitive": true,
-            "paste_sent": false,
-            "application_verified": false
-        });
-        if mode != "direct" {
-            out["entry_mode"] = mode.into();
-            out["key_strokes"] = strokes.len().into();
-        }
-        if mode == "gtk-hex" {
-            out["next_action"] = "Check the resulting text. When the active input method intercepts GTK Unicode composition, use vnc_text with a negotiated clipboard or a bound guest profile.".into();
-        } else if mode == "richedit-hex" {
-            out["next_action"] = "Check the resulting text. Active Chinese input methods intercept lowercase hex letters a-f; use vnc_text or entry_mode=win-alt for Windows ASCII.".into();
-        }
-        Ok(out)
+            "paste_sent": false
+        }))
     }
 
     async fn send_direct(
@@ -678,26 +740,23 @@ impl Input {
                 .lock()
                 .leds
                 .as_ref()
-                .and_then(|v| v["num_lock"].as_bool())
+                .and_then(|v| v.num_lock)
                 .context("win-alt requires known Num Lock LED state from the VNC server")?;
             !num_lock
         } else {
             false
         };
         let planned = win_alt_duration(&items, delay, gap, toggle_num_lock);
-        ensure!(
-            planned <= budget,
-            "expanded keyboard input exceeds action budget"
-        );
+        ensure!(planned <= budget, "keyboard input exceeds action budget");
         if toggle_num_lock {
             self.tap_code(link, NUMLOCK, KEY_HOLD).await?;
             let confirmed = link
                 .await_led("num_lock", true, NUMLOCK_WAIT.min(budget))
                 .await?;
-            ensure!(
-                confirmed,
-                "could not confirm Num Lock ON before win-alt input"
-            );
+            if !confirmed {
+                let _ = self.tap_code(link, NUMLOCK, KEY_HOLD).await;
+                bail!("could not confirm Num Lock ON before win-alt input");
+            }
             sleep(gap).await;
         }
         let mut strokes = usize::from(toggle_num_lock) * 2;
@@ -727,7 +786,7 @@ impl Input {
                     sleep(gap).await;
                 }
             }
-            Ok::<_, anyhow::Error>(())
+            check_caps()
         }
         .await;
         let restore = if toggle_num_lock {
@@ -744,7 +803,6 @@ impl Input {
         };
         typed?;
         restore?;
-        check_caps()?;
         let n = text.chars().count();
         Ok(json!({
             "submitted_characters": n,
@@ -756,8 +814,7 @@ impl Input {
             "num_lock_toggled": toggle_num_lock,
             "transport": "keys",
             "input_method_sensitive": false,
-            "paste_sent": false,
-            "application_verified": false
+            "paste_sent": false
         }))
     }
 }
@@ -768,17 +825,6 @@ fn chord_duration(c: &Chord, hold: Duration) -> Duration {
     } else {
         hold
     }
-}
-
-fn chord_sequence_duration(strokes: &[Chord], hold: Duration, gap: Duration) -> Duration {
-    let mut total = Duration::ZERO;
-    for (i, c) in strokes.iter().enumerate() {
-        total += chord_duration(c, hold);
-        if i + 1 < strokes.len() {
-            total += gap;
-        }
-    }
-    total
 }
 
 fn direct_duration(strokes: &[Chord], hold: Duration, gap: Duration) -> Duration {

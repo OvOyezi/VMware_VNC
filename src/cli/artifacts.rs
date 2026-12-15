@@ -4,10 +4,10 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::{ErrorKind, Write},
+    io::Write,
     path::{Path, PathBuf},
 };
-use tempfile::{Builder, NamedTempFile};
+use tempfile::Builder;
 
 pub(super) fn format<'a>(
     explicit: Option<&'a str>,
@@ -30,144 +30,23 @@ pub(super) fn format<'a>(
     Ok(explicit.or(inferred))
 }
 
-struct Staged {
-    temp: NamedTempFile,
-    destination: PathBuf,
-}
-impl Staged {
-    fn new(path: &Path, bytes: &[u8]) -> Result<Self> {
-        let mut destination = path.to_path_buf();
-        let metadata = match fs::symlink_metadata(path) {
-            Ok(_) => {
-                destination = fs::canonicalize(path)?;
-                let file = fs::metadata(&destination)?;
-                ensure!(file.is_file(), "output is not a regular file");
-                let _ = fs::OpenOptions::new().write(true).open(&destination)?;
-                Some(file)
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
-        };
-        let parent = destination.parent().context("missing output parent")?;
-        fs::create_dir_all(parent)?;
-        let mut builder = Builder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            builder.permissions(fs::Permissions::from_mode(0o666));
-        }
-        let mut temp = builder.prefix(".vnc-image-").tempfile_in(parent)?;
-        temp.write_all(bytes)?;
-        if let Some(file) = metadata {
-            temp.as_file().set_permissions(file.permissions())?;
-        }
-        Ok(Self { temp, destination })
-    }
-    fn publish(self) -> Result<()> {
-        self.temp
-            .persist(&self.destination)
-            .with_context(|| format!("could not publish {}", self.destination.display()))?;
-        Ok(())
-    }
-}
-
-fn stage(path: &Path, bytes: &[u8]) -> Result<Staged> {
-    Staged::new(path, bytes).with_context(|| format!("could not save {}", path.display()))
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    ensure!(
+        !path.is_dir(),
+        "output is not a regular file: {}",
+        path.display()
+    );
+    let parent = path.parent().context("missing output parent")?;
+    fs::create_dir_all(parent)?;
+    let mut temp = Builder::new().prefix(".vnc-image-").tempfile_in(parent)?;
+    temp.write_all(bytes)?;
+    temp.persist(path)
+        .with_context(|| format!("could not publish {}", path.display()))?;
+    Ok(())
 }
 
 fn checksum(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
-}
-
-#[cfg(windows)]
-fn directory_writer(root: &Path) -> Result<fs::File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x04000000;
-    Ok(fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .share_mode(0)
-        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
-        .open(root.join(".vmware-vnc-inspect.lock"))?)
-}
-#[cfg(not(windows))]
-fn directory_writer(root: &Path) -> Result<fs::File> {
-    let dir = fs::File::open(root)?;
-    dir.try_lock()?;
-    Ok(dir)
-}
-
-struct Previous {
-    path: PathBuf,
-    backup: Option<tempfile::TempDir>,
-}
-impl Previous {
-    fn capture(file: &Staged) -> Result<Self> {
-        let path = &file.destination;
-        let backup = if path.try_exists()? {
-            let folder = Builder::new()
-                .prefix(".vnc-previous-")
-                .tempdir_in(path.parent().unwrap())?;
-            let copy = folder.path().join("original");
-            if fs::hard_link(path, &copy).is_err() {
-                fs::copy(path, copy)?;
-            }
-            Some(folder)
-        } else {
-            None
-        };
-        Ok(Self {
-            path: path.clone(),
-            backup,
-        })
-    }
-    fn restore(self) -> Result<()> {
-        if let Some(backup) = self.backup {
-            if let Err(e) = fs::rename(backup.path().join("original"), &self.path) {
-                anyhow::bail!(
-                    "could not restore {}: {e}; previous image at {}",
-                    self.path.display(),
-                    backup.keep().join("original").display()
-                );
-            }
-        } else {
-            fs::remove_file(&self.path)?;
-        }
-        Ok(())
-    }
-}
-
-fn publish_flat(pending: Vec<Staged>) -> Result<()> {
-    if pending.len() == 1 {
-        return pending.into_iter().next().unwrap().publish();
-    }
-    let originals = pending
-        .iter()
-        .map(|file| {
-            Previous::capture(file)
-                .with_context(|| format!("could not preserve {}", file.destination.display()))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let mut published = Vec::new();
-    for (file, original) in pending.into_iter().zip(originals) {
-        if let Err(error) = file.publish() {
-            let failures: Vec<_> = published
-                .into_iter()
-                .rev()
-                .filter_map(|old: Previous| old.restore().err())
-                .map(|e| e.to_string())
-                .collect();
-            if !failures.is_empty() {
-                return Err(error.context(format!(
-                    "could not restore all prior outputs: {}",
-                    failures.join(", ")
-                )));
-            }
-            return Err(error);
-        }
-        published.push(original);
-    }
-    Ok(())
 }
 
 pub(super) fn save_image(reply: &mut Reply, op: &str, output: Option<&str>) -> Result<()> {
@@ -188,7 +67,7 @@ pub(super) fn save_image(reply: &mut Reply, op: &str, output: Option<&str>) -> R
             .unwrap_or_else(|| format!("{filename}.{extension}").into()),
     )?;
     let saved = path.to_str().context("output path is not valid Unicode")?;
-    stage(&path, bytes)?.publish()?;
+    write_atomic(&path, bytes)?;
     reply.data["saved"] = saved.into();
     reply.data["saved_sha256"] = checksum(bytes).into();
     Ok(())
@@ -201,61 +80,48 @@ pub(super) fn save_inspection(reply: &mut Reply, root: &Path, unique: bool) -> R
         let root = std::path::absolute(root)?;
         fs::create_dir_all(&root)
             .with_context(|| format!("could not create {}", root.display()))?;
-        let _writer = if unique {
-            None
-        } else {
-            Some(directory_writer(&root).with_context(|| format!(
-                "could not lock {} for inspection output; use --unique for concurrent inspections",
-                root.display()
-            ))?)
-        };
-        let staging = if unique {
-            Some(
-                Builder::new()
-                    .prefix(".vnc-staging-")
-                    .tempdir_in(&root)
-                    .with_context(|| {
-                        format!("could not stage an inspection under {}", root.display())
-                    })?,
-            )
-        } else {
-            None
-        };
-        let published = if unique {
-            root.join(format!("frame-{}", uuid::Uuid::new_v4()))
-        } else {
-            root
-        };
-        let mut pending = Vec::new();
-        for (name, _, bytes) in &reply.images {
-            let filename = format!("{name}.png");
-            let final_path = published.join(&filename);
-            if let Some(staging) = &staging {
+        if unique {
+            let staging = Builder::new()
+                .prefix(".vnc-staging-")
+                .tempdir_in(&root)
+                .with_context(|| {
+                    format!("could not stage an inspection under {}", root.display())
+                })?;
+            let published = root.join(format!("frame-{}", uuid::Uuid::new_v4()));
+            for (name, _, bytes) in &reply.images {
+                let filename = format!("{name}.png");
+                let final_path = published.join(&filename);
                 fs::write(staging.path().join(&filename), bytes)
                     .with_context(|| format!("could not stage {}", final_path.display()))?;
-            } else {
-                let next = stage(&final_path, bytes)?;
-                ensure!(
-                    !pending
-                        .iter()
-                        .any(|p: &Staged| p.destination == next.destination),
-                    "multiple inspection files resolve to {}",
-                    next.destination.display()
-                );
-                pending.push(next);
+                saved[name] = final_path
+                    .to_str()
+                    .context("output path is not valid Unicode")?
+                    .into();
+                hashes[name] = checksum(bytes).into();
             }
-            saved[name] = final_path
-                .to_str()
-                .context("output path is not valid Unicode")?
-                .into();
-            hashes[name] = checksum(bytes).into();
-        }
-        if let Some(staging) = staging {
             fs::rename(staging.path(), &published)
                 .with_context(|| format!("could not publish {}", published.display()))?;
             let _ = staging.keep();
         } else {
-            publish_flat(pending)?;
+            // Pre-check destinations before publishing any file so a bad directory target leaves
+            // prior files untouched.
+            for (name, _, _) in &reply.images {
+                let target = root.join(format!("{name}.png"));
+                ensure!(
+                    !target.is_dir(),
+                    "output is not a regular file: {}",
+                    target.display()
+                );
+            }
+            for (name, _, bytes) in &reply.images {
+                let target = root.join(format!("{name}.png"));
+                write_atomic(&target, bytes)?;
+                saved[name] = target
+                    .to_str()
+                    .context("output path is not valid Unicode")?
+                    .into();
+                hashes[name] = checksum(bytes).into();
+            }
         }
     }
     reply.data["saved"] = saved;

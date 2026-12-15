@@ -165,6 +165,7 @@ impl Layout {
             }
         }
     }
+    #[cfg(test)]
     pub fn raw_pixels(self, data: &[u8]) -> Vec<[u8; 3]> {
         let count = data.len() / self.stride;
         let mut out = vec![[0u8; 3]; count];
@@ -193,6 +194,7 @@ impl Layout {
             }
         }
     }
+    #[cfg(test)]
     pub fn compact_pixels(self, data: &[u8]) -> Vec<[u8; 3]> {
         let count = data.len() / self.cpixel();
         let mut out = vec![[0u8; 3]; count];

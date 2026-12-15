@@ -1,5 +1,12 @@
 # 更新记录
 
+## 2.0.0
+
+- **破坏性接口收敛（MCP 25 → 23 个工具）**：移除 `vnc_wake`、`vnc_wait` 两个低价值工具以及 `richedit-hex`/`gtk-hex` 输入模式；将 `keyboard_fields` 键盘/IME 状态查询合入 `vnc_status`（移除始终为空的 `ime_name`/`composition` 死字段）；取消 `"default"` 隐式会话双轨特例；全部 23 个 MCP 工具统一启用 `additionalProperties: false` 与强类型校验。
+- **放宽过度防御护栏并提升交互响应速度**：`vnc_click_if_matches` 默认匹配参考图后立即点击（避免按钮悬停高亮导致误拒，保留可选 `verify_after_move` 与 `pixel_threshold`）；纯键盘/剪贴板与非视觉 CLI 命令跳过建连首帧抓屏；只读请求超时/取消及偶发抓帧失败不再销毁活跃连接；`method=guest` 来宾剪贴板粘贴不再强制要求 `focus_x`/`focus_y`；大幅提速连续滚轮并支持 `vnc_key_up` 逐键释放。
+- **架构解耦与依赖瘦身**：消除 `service` 与 `session` 的双向循环依赖，收敛重复的校验包装层与无效安全装饰代码，移除 `zeroize`、`rustix::process` 及来宾助手中冗余的 `sha2` 依赖，并放宽 Linux 来宾剪贴板对 Wayland/Xauthority 多实例的严格报错（优先尊重 `WAYLAND_DISPLAY`）。
+- **VMware 实机修复与来宾加速**：修复 `auto` 模式初始探测超时后在 VMware Workstation 上延迟切换与主连接遗留捕获句柄阻塞 `win-alt` 1×1 `LED_VM` 探针的问题，`win-alt` 确认失败时自动还原 `Num Lock`；来宾助手读完请求后自删 `request.json`，单次 `vmrun` 交互减少一次宿主清理调用（耗时降低约 23%）。
+
 ## 1.0.4
 
 - 根治 Windows 中文输入法环境下英文键入变成中文乱码的问题：重构 RFB 组合键与键入时序，为修饰键建立/释放及连续击键补足稳定间隔，并在 `direct` 模式合并连续上档字符的 `Shift_L` 持有以消除反复抖动。
